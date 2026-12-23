@@ -52,3 +52,26 @@ CLI 参考：[Codex JSONL eval](https://developers.openai.com/blog/eval-skills)�
 说明：测试替身是确定性参考实现，不代表真实 Codex 模型已经通过两个任务。样例故意保留未修的源文件，测试时复制到一次性工作目录。
 
 Chromium 前端烟雾测试也已通过：实际 Vite 页面选 Codex 引擎、节点模型、审核目标和 2 次返工；验证请求分离 providerKeys 与 graph，模拟 SSE 首轮失败/次轮通过后节点状态、attempt 运行记录、工具轨迹与文件变更正确显示；非正常 SSE 断开被标记为错误，页面无异常。此 UI 测试的后端响应为测试桩，不代表真实模型调用。
+
+## DeepSeek Harness（新增执行器）
+
+`DeepSeek Harness (dsh CLI)` 是第四个 Execution engine，可用于开发、只读分析以及独立 Review Gate。它不是 Native Tools 或 DeepSeek API 对话的别名，而是启动官方 headless agent 进程：
+
+```bash
+dsh --profile headless --permission-mode workspace-write --approval-policy never --json -
+```
+
+审核/Analysis 使用 `read-only`，不会在同一 Session 中混用实施和审核。审核退回时续跑相同工作目录的原 `--session-id`；CLI 失败或 final reason 非 completed 不会标为成功。工具调用、结果、Session ID、可用用量及实际文件 diff 仍进入 MAG RunRecord。不会开启 full-access/auto 模式或额外授予 Git 元数据目录。
+
+配置注意：
+
+- 官方安装与 CLI 文档：[DeepSeek Harness CLI](https://github.com/deepseek-ai/deepseek-harness/tree/master/apps/cli)；headless 流协议、权限、Session 与凭据：[Headless 文档](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/bundle/headless/README.md)。
+- 安装 CLI 后先确认 `dsh --profile headless --help` 可用。执行引擎默认沿用你实际的 headless profile 模型路由；当前不支持通过 MAG 模型文本框随意覆盖路由，显式不受支持的模型字段会报错。
+- 如果在 MAG 设置中配置 DeepSeek API Key，仅作为子进程环境变量传给 DSH；未配置则使用本机环境及 DSH 已配置的 headless 凭据链。不要把 Key 放到 graph、命令行或测试用例。Headless 默认不读取 GUI 已保存的账号凭据；CC Switch 若只修改 GUI/web profile，需要另确认 headless profile 的路由配置。
+- 遵循既有 DSH sandbox 安全政策；FileScope 仍会在执行后检查观察到的越权写入，不是额外的 OS 级文件读取隔离。
+
+专用用例：[agent-dsh-repair.mag](../examples/agent-dsh-repair.mag/README.md)，复用故障 Python 项目，完整验证 Harness 实施→实际 pytest→独立只读审核→同 Session 返工。测试环境必须是独立工作副本。
+
+DSH 新增验证：16 项 adapter 测试 + 3 项 API/DAG 集成测试（总计 76 项），含真实测试替身 CLI 子进程、首次失败 → 审核拒绝 → 原 Session 续跑 → pytest 通过 → 新只读审核 Session 通过。另通过真实 Chromium/Vite 交互烟测（mock SSE 响应），确认三个入口、Key 不存入图、模型继承不干扰 headless profile；前端类型检查和生产构建通过。
+
+补充真实 CLI 验证（Linux，官方 npm `@deepseek-ai/dsh@0.3.0-rc.4`，隔离 DSH_HOME）：实际安装并启动 dsh headless，通过本地确定性 OpenAI-compatible 测试服务返回工具调用，官方 Harness workspace-write sandbox 真正执行 write 工具，令独立测试文件内容从 before 变为指定内容；MAG 收到 tool_call/result、实际 files/diff、真实 Session ID、step usage 和 completed final，进程退出码为 0。随后以原 Session ID、read-only 再次启动并成功续跑，返回完成结果，未修改文件，进程退出码为 0。保留 Harness 工具集（23 项声明），不使用空工具开关、不绕过权限。测试模型响应为确定性替身，未进行付费或真实 DeepSeek 模型推理，也未验证 Windows 沙箱。

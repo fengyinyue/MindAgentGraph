@@ -1901,3 +1901,13 @@ async def run_node_codex_code(**kwargs: Any) -> AsyncIterator[str]:
     async with aclosing(runner(**kwargs)) as stream:
         async for chunk in stream:
             yield chunk
+
+
+async def run_node_deepseek_harness(**kwargs: Any) -> AsyncIterator[str]:
+    """Use the official dsh headless CLI with MAG's streaming protocol."""
+    from contextlib import aclosing
+    from app.services.deepseek_harness_runner import run_node_deepseek_harness as runner
+
+    async with aclosing(runner(**kwargs)) as stream:
+        async for chunk in stream:
+            yield chunk

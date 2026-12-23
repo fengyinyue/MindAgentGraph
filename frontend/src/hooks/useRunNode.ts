@@ -571,7 +571,7 @@ export function useRunNode() {
         : undefined;
       const engine = codeExecutionEngine(node);
       const { provider, model } = resolveNodeModel(node, true);
-      if (engine === "native-tools" && !provider.startsWith("local-") && !useKeyStore.getState().keys[provider]) {
+      if ((engine === "native-tools" || engine === "deepseek-harness") && !provider.startsWith("local-") && !useKeyStore.getState().keys[provider]) {
         useMonitorStore.getState().addLog({
           level: "warn",
           source: "provider",
@@ -627,7 +627,7 @@ export function useRunNode() {
           userPrompt: opts.userPrompt,
           provider,
           model,
-          apiKey: engine === "native-tools" ? useKeyStore.getState().getKey(provider) : undefined,
+          apiKey: engine === "native-tools" || engine === "deepseek-harness" ? useKeyStore.getState().getKey(provider) : undefined,
           runId,
           executionEngine: engine,
         },
@@ -718,7 +718,7 @@ export function useRunNode() {
             const rec = useGraphStore.getState().nodes
               .find((n) => n.id === nodeId)?.runHistory
               ?.find((r) => r.id === runRecordId);
-            if (engine !== "codex-code") materializeTraceNodes(nodeId, rec);
+            if (engine !== "codex-code" && engine !== "deepseek-harness") materializeTraceNodes(nodeId, rec);
             useGraphStore.getState().patchNodeData(nodeId, { status: "done" });
             useMonitorStore.getState().addLog({ level: "info", source: "code", status: "DONE", nodeId, nodeTitle: node.title, message: "Execution run done" });
             setRunning(null);

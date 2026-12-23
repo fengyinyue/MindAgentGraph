@@ -1,0 +1,8 @@
+{
+  "name": "DeepSeek Harness 修复与审核",
+  "version": "0.1.0",
+  "rootGraph": "graphs/main.json",
+  "description": "真实 dsh CLI 执行、确定性 pytest、独立只读 Harness 审核和同会话返工",
+  "createdAt": "2026-12-23T00:00:00.000Z",
+  "updatedAt": "2026-12-23T00:00:00.000Z"
+}

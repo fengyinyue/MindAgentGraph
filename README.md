@@ -64,7 +64,7 @@ Responsibilities at each stage:
 | Analysis | Read-only analysis of the project, no file modifications | Relevant files, current state, risks, suggested entry points |
 | Design | Generate design plans or content outlines | Markdown, Mermaid, implementation steps, acceptance criteria |
 | File Scope | Limit the set of readable/writable files | allow / deny path rules |
-| Execution | Execute code or file modifications, choose Native Tools or Claude Code | Modification summary, changed files, diff, tool trace, run record |
+| Execution | Execute code or file modifications, choose Native Tools, Claude Code, Codex Code, or DeepSeek Harness | Modification summary, changed files, diff, tool trace, run record |
 | Test | Run deterministic test commands | test report, stdout, stderr, failure reasons |
 | Review | Audit results, risks, and omissions | Issue list, fix suggestions, pass/fail verdict |
 
@@ -79,7 +79,7 @@ Commonly used node types:
 - `filescope`: File scope node that constrains the paths an Execution node can touch.
 - `analysis`: Read-only analysis node that can read the project but not modify files.
 - `design`: Design artifact node, suited for generating plans, diagrams, documents, and specs.
-- `code`: Execution node (displayed as Execution in the UI), responsible for actually reading/writing files and running verification commands. Currently supports `Native Tools` and `Claude Code` execution engines.
+- `code`: Execution node (displayed as Execution in the UI), responsible for actually reading/writing files and running verification commands. Supports `Native Tools`, `Claude Code`, `Codex Code`, and `DeepSeek Harness`.
 - `test`: Test node that runs test commands and outputs a test report.
 - `task`: General task node, suitable as a manual checkpoint, note, summary, or process placeholder.
 - `tool`: Tool node for expressing materializable tool calls.
@@ -99,7 +99,7 @@ This makes workflows behave more like a real data pipeline, rather than "stuffin
 
 ## Execution Model
 
-**V0.2 preview:** [Agent execution and review-gate workflows](doc/agent-execution-v0.2.md). Codex Code is a real execution engine; DAG runs dispatch actual code/test operators and bounded review rework.
+**V0.2 preview:** [Agent execution and review-gate workflows](doc/agent-execution-v0.2.md). Codex Code and DeepSeek Harness are real CLI execution engines; DAG runs dispatch actual code/test operators and bounded review rework. DSH uses its configured headless model route.
 
 Execution nodes can select an execution engine in the UI.
 

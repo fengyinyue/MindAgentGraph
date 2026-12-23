@@ -16,8 +16,8 @@ export function isProvider(value: unknown): value is NodeProvider {
 /** Legacy execution nodes default to Claude Code; Analysis defaults to read-only Native Tools. */
 export function codeExecutionEngine(node: NodeBase): CodeExecutionEngine {
   const value = node.data?.executionEngine;
-  if (node.type === "analysis") return value === "codex-code" ? "codex-code" : "native-tools";
-  return value === "native-tools" || value === "codex-code" ? value : "claude-code";
+  if (node.type === "analysis") return value === "codex-code" || value === "deepseek-harness" ? value : "native-tools";
+  return value === "native-tools" || value === "codex-code" || value === "deepseek-harness" ? value : "claude-code";
 }
 
 export function fixedExecutionProvider(engine: CodeExecutionEngine): NodeProvider {
@@ -25,9 +25,17 @@ export function fixedExecutionProvider(engine: CodeExecutionEngine): NodeProvide
   return engine === "claude-code" ? "local-claude" : "deepseek";
 }
 
+export function isHarnessReview(node: NodeBase) {
+  return (node.type === "task" || node.type === "prompt") &&
+    !!node.data?.reviewTargetNodeId && node.data?.reviewEngine === "deepseek-harness";
+}
+
 /** Manual execution and DAG dispatch use the same per-node override precedence. */
 export function resolveNodeModel(node: NodeBase, executingCode = false) {
   const settings = useProviderStore.getState();
+  const harness = executingCode ? codeExecutionEngine(node) === "deepseek-harness" : isHarnessReview(node);
+  // Let the installed DSH headless profile own model selection. Do not inherit the cloud default.
+  if (harness) return { provider: "deepseek" as const, model: undefined };
   const provider = executingCode
     ? fixedExecutionProvider(codeExecutionEngine(node))
     : isProvider(node.data?.provider) ? node.data.provider : settings.provider;

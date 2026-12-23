@@ -1,0 +1,250 @@
+{
+  "nodes": [
+    {
+      "id": "requirements",
+      "type": "asset",
+      "title": "需求 / 范围",
+      "position": {
+        "x": 0,
+        "y": 0
+      },
+      "contextMode": "inherit",
+      "fileScope": {
+        "allow": [],
+        "deny": []
+      },
+      "toolPolicy": {
+        "tools": [],
+        "deny": []
+      },
+      "data": {
+        "purpose": "修复 calculator.py 中的 total_price。整数分金额，价格和数量非负，折扣百分数在0..100，计算总价后按百分比折扣并向下取整；非法范围抛出 ValueError。保留原函数接口，不改已有测试。",
+        "outputs": [
+          {
+            "id": "requirements",
+            "name": "明确需求",
+            "type": "unknown"
+          }
+        ]
+      },
+      "purpose": "修复 calculator.py 中的 total_price。整数分金额，价格和数量非负，折扣百分数在0..100，计算总价后按百分比折扣并向下取整；非法范围抛出 ValueError。保留原函数接口，不改已有测试。",
+      "runHistory": [],
+      "resourceRefs": [],
+      "metadata": {},
+      "output": "修复 calculator.py 中的 total_price。整数分金额，价格和数量非负，折扣百分数在0..100，计算总价后按百分比折扣并向下取整；非法范围抛出 ValueError。保留原函数接口，不改已有测试。"
+    },
+    {
+      "id": "analysis",
+      "type": "analysis",
+      "title": "只读项目分析",
+      "position": {
+        "x": 300,
+        "y": 0
+      },
+      "contextMode": "inherit",
+      "fileScope": {
+        "allow": [],
+        "deny": []
+      },
+      "toolPolicy": {
+        "tools": [],
+        "deny": []
+      },
+      "data": {
+        "purpose": "阅读源代码与现有测试，定位故障、列出改动建议和验收条件。不修改任何文件。保证普通金额、折扣、0数量、100%折扣、舍入与非法参数均符合约定。",
+        "executionEngine": "deepseek-harness",
+        "provider": "deepseek",
+        "model": "",
+        "inputs": [
+          {
+            "id": "requirements",
+            "name": "需求",
+            "type": "unknown"
+          }
+        ],
+        "outputs": [
+          {
+            "id": "report",
+            "name": "分析报告",
+            "type": "unknown"
+          }
+        ]
+      },
+      "purpose": "阅读源代码与现有测试，定位故障、列出改动建议和验收条件。不修改任何文件。保证普通金额、折扣、0数量、100%折扣、舍入与非法参数均符合约定。",
+      "runHistory": [],
+      "resourceRefs": [],
+      "metadata": {}
+    },
+    {
+      "id": "implement",
+      "type": "code",
+      "title": "DeepSeek Harness 执行",
+      "position": {
+        "x": 620,
+        "y": 0
+      },
+      "contextMode": "inherit",
+      "fileScope": {
+        "allow": [
+          "calculator.py",
+          "__pycache__/**",
+          ".pytest_cache/**",
+          "tests/__pycache__/**"
+        ],
+        "deny": [
+          "test_*.py",
+          "tests/**",
+          "pytest.ini",
+          "README.md"
+        ]
+      },
+      "toolPolicy": {
+        "tools": [],
+        "deny": []
+      },
+      "data": {
+        "purpose": "根据上游分析完成实际代码修复。只修改目标源码；不得改测试、pytest.ini 或安装依赖。可执行现有测试验证。保证普通金额、折扣、0数量、100%折扣、舍入与非法参数均符合约定。",
+        "executionEngine": "deepseek-harness",
+        "provider": "deepseek",
+        "model": "",
+        "inputs": [
+          {
+            "id": "report",
+            "name": "分析报告",
+            "type": "unknown"
+          }
+        ],
+        "outputs": [
+          {
+            "id": "codeOutput",
+            "name": "执行产物",
+            "type": "unknown"
+          }
+        ]
+      },
+      "purpose": "根据上游分析完成实际代码修复。只修改目标源码；不得改测试、pytest.ini 或安装依赖。可执行现有测试验证。保证普通金额、折扣、0数量、100%折扣、舍入与非法参数均符合约定。",
+      "runHistory": [],
+      "resourceRefs": [],
+      "metadata": {}
+    },
+    {
+      "id": "test",
+      "type": "test",
+      "title": "真实 pytest 测试",
+      "position": {
+        "x": 940,
+        "y": 0
+      },
+      "contextMode": "inherit",
+      "fileScope": {
+        "allow": [],
+        "deny": []
+      },
+      "toolPolicy": {
+        "tools": [],
+        "deny": []
+      },
+      "data": {
+        "purpose": "执行现有测试并产生真实退出码；不通过时不可交付。",
+        "testCommand": "python -m pytest",
+        "timeoutSeconds": 60,
+        "inputs": [
+          {
+            "id": "implementation",
+            "name": "实现结果",
+            "type": "unknown"
+          }
+        ],
+        "outputs": [
+          {
+            "id": "testReport",
+            "name": "实际测试结果",
+            "type": "unknown"
+          }
+        ]
+      },
+      "purpose": "执行现有测试并产生真实退出码；不通过时不可交付。",
+      "runHistory": [],
+      "resourceRefs": [],
+      "metadata": {}
+    },
+    {
+      "id": "review",
+      "type": "task",
+      "title": "独立只读审核（退回 Harness）",
+      "position": {
+        "x": 1260,
+        "y": 0
+      },
+      "contextMode": "inherit",
+      "fileScope": {
+        "allow": [],
+        "deny": []
+      },
+      "toolPolicy": {
+        "tools": [],
+        "deny": []
+      },
+      "data": {
+        "purpose": "审核实际 diff、测试结果和要求。发现漏测、越权或违反约定则 passed=false 并给出具体修复建议；否则 passed=true 并写明依据。只输出 JSON。保证普通金额、折扣、0数量、100%折扣、舍入与非法参数均符合约定。",
+        "reviewTargetNodeId": "implement",
+        "maxReviewRetries": 2,
+        "provider": "deepseek",
+        "model": "",
+        "inputs": [
+          {
+            "id": "testReport",
+            "name": "测试记录",
+            "type": "unknown"
+          }
+        ],
+        "outputs": [
+          {
+            "id": "verdict",
+            "name": "审核结论",
+            "type": "unknown"
+          }
+        ],
+        "reviewEngine": "deepseek-harness"
+      },
+      "purpose": "审核实际 diff、测试结果和要求。发现漏测、越权或违反约定则 passed=false 并给出具体修复建议；否则 passed=true 并写明依据。只输出 JSON。保证普通金额、折扣、0数量、100%折扣、舍入与非法参数均符合约定。",
+      "runHistory": [],
+      "resourceRefs": [],
+      "metadata": {}
+    }
+  ],
+  "links": [
+    {
+      "id": "l1",
+      "source": "requirements",
+      "target": "analysis",
+      "sourceHandle": "requirements",
+      "targetHandle": "requirements",
+      "label": "requirements"
+    },
+    {
+      "id": "l2",
+      "source": "analysis",
+      "target": "implement",
+      "sourceHandle": "report",
+      "targetHandle": "report",
+      "label": "report"
+    },
+    {
+      "id": "l3",
+      "source": "implement",
+      "target": "test",
+      "sourceHandle": "codeOutput",
+      "targetHandle": "implementation",
+      "label": "implementation"
+    },
+    {
+      "id": "l4",
+      "source": "test",
+      "target": "review",
+      "sourceHandle": "testReport",
+      "targetHandle": "testReport",
+      "label": "testReport"
+    }
+  ]
+}

@@ -64,7 +64,7 @@ Requirement
 | Analysis | 只读分析项目，不修改文件 | 相关文件、现状、风险、建议入口 |
 | Design | 生成设计方案或内容规划 | Markdown、Mermaid、实施步骤、验收标准 |
 | File Scope | 限定可读写文件范围 | allow / deny 路径规则 |
-| Execution | 执行代码或文件修改，可选择 Native Tools、Claude Code 或 Codex Code | 修改摘要、changed files、diff、工具轨迹、运行记录 |
+| Execution | 执行代码或文件修改，可选择 Native Tools、Claude Code、Codex Code 或 DeepSeek Harness | 修改摘要、changed files、diff、工具轨迹、运行记录 |
 | Test | 运行确定性的测试命令 | test report、stdout、stderr、失败原因 |
 | Review | 审查结果、风险和遗漏 | 问题清单、修复建议、是否通过 |
 
@@ -79,7 +79,7 @@ Requirement
 - `filescope`：文件作用域节点，约束 Execution 可触碰的路径。
 - `analysis`：只读分析节点，可以读取项目但不修改文件。
 - `design`：设计产物节点，适合生成方案、图表、文档和规格。
-- `code`：执行节点，界面中可显示为 Execution，负责真实读写文件和运行验证命令。当前支持 `Native Tools` 和 `Claude Code` 两种执行引擎。
+- `code`：执行节点，界面中可显示为 Execution，负责真实读写文件和运行验证命令。当前支持 `Native Tools`、`Claude Code`、`Codex Code`、`DeepSeek Harness` 四种执行引擎。
 - `test`：测试节点，负责运行测试命令并输出测试报告。
 - `task`：普通任务节点，适合作为人工检查点、说明、总结或流程占位。
 - `tool`：工具节点，用于表达可物化的工具调用。
@@ -99,7 +99,7 @@ MindAgentGraph 支持节点端口和上下文模式：
 
 ## 执行模型
 
-**V0.2 预览：** [成熟 Agent 执行、节点级模型和审核返工](doc/agent-execution-v0.2.md)。Codex Code 已加入真实 Execution，DAG 运行 Code/Test/Review Gate。
+**V0.2 预览：** [成熟 Agent 执行、节点级模型和审核返工](doc/agent-execution-v0.2.md)。Codex Code 与 DeepSeek Harness 已加入真实 Execution，DAG 运行 Code/Test/Review Gate。
 
 Execution 节点可以在界面中选择执行引擎。
 
@@ -124,7 +124,7 @@ Execution 节点可以在界面中选择执行引擎。
 - File Scope 会写入提示词，并在运行结束后检查是否修改了 allow / deny 之外的文件。需要注意，它不像 Native Tools 一样在工具层强制拦截。
 - 可通过 `MAG_CLAUDE_CODE_CMD` 覆盖 Claude Code 命令，例如指定自定义参数或可执行文件路径。
 
-Analysis 节点使用 Native Tools 或 Codex 只读模式，适合在执行前理解项目。
+Analysis 节点使用 Native Tools、Codex 或 DeepSeek Harness 只读模式，适合在执行前理解项目。
 
 Test 节点负责运行确定性的测试命令，例如：
 
@@ -154,7 +154,7 @@ npm test
 - Python 3.11+
 - uv
 - Rust，仅 Tauri 桌面模式需要
-- 可选：Claude Code CLI / Codex CLI（使用相应 Execution 引擎时安装并登录）
+- 可选：Claude Code CLI / Codex CLI / DeepSeek Harness (dsh)（使用相应 Execution 引擎时安装并登录）
 
 ### 安装依赖
 
@@ -212,6 +212,7 @@ cargo tauri dev
 | 用途 | 环境变量 |
 | --- | --- |
 | Claude Code 执行引擎命令 | `MAG_CLAUDE_CODE_CMD` |
+| DeepSeek Harness CLI 启动程序 | `MAG_DSH_CODE_CMD` |
 | 本地 Claude CLI 通用命令 | `MAG_LOCAL_CLAUDE_CMD` |
 
 ## 项目结构

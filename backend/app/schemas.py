@@ -7,7 +7,7 @@ NodeType = Literal[
 ]
 ContextMode = Literal["inherit", "explicit", "isolated"]
 ProviderName = Literal["anthropic", "deepseek", "openai", "local-claude", "local-codex"]
-CodeExecutionEngine = Literal["native-tools", "claude-code", "codex-code"]
+CodeExecutionEngine = Literal["native-tools", "claude-code", "codex-code", "deepseek-harness"]
 
 
 class Position(BaseModel):

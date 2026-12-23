@@ -16,7 +16,7 @@ def workspace_lock(project_dir: str) -> asyncio.Lock:
     return _WORKSPACE_LOCKS.setdefault(os.path.normcase(os.path.realpath(project_dir)), asyncio.Lock())
 
 
-ENGINE_PROVIDER = {"native-tools": "deepseek", "claude-code": "local-claude", "codex-code": "local-codex"}
+ENGINE_PROVIDER = {"native-tools": "deepseek", "claude-code": "local-claude", "codex-code": "local-codex", "deepseek-harness": "deepseek"}
 
 
 async def run_code_operator(*, execution_engine: str, read_only: bool = False,
@@ -25,10 +25,14 @@ async def run_code_operator(*, execution_engine: str, read_only: bool = False,
     if execution_engine not in ENGINE_PROVIDER:
         raise ProviderError(f"Unsupported execution engine: {execution_engine}")
     if read_only and execution_engine == "claude-code":
-        raise ProviderError("Claude Code write engine cannot be used for read-only analysis; select Codex or Native Tools.")
+        raise ProviderError("Claude Code write engine cannot be used for read-only analysis; select Codex, DeepSeek Harness or Native Tools.")
     if execution_engine == "codex-code":
         runner = code_runner.run_node_codex_code(
             **kwargs, read_only=read_only, resume_session_id=resume_session_id
+        )
+    elif execution_engine == "deepseek-harness":
+        runner = code_runner.run_node_deepseek_harness(
+            **kwargs, api_key=api_key, read_only=read_only, resume_session_id=resume_session_id
         )
     elif execution_engine == "claude-code":
         runner = code_runner.run_node_claude_code(**kwargs)

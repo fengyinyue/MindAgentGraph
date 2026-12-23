@@ -2,7 +2,7 @@ import { useGraphStore } from "@/store/graphStore";
 import { useRunNode } from "@/hooks/useRunNode";
 import type { CodeExecutionEngine, Provider } from "@/api/backend";
 import { useProviderStore, DEFAULT_MODELS } from "@/store/providerStore";
-import { codeExecutionEngine, fixedExecutionProvider, isProvider, NODE_PROVIDERS, upstreamNodeIds } from "@/utils/nodeExecution";
+import { codeExecutionEngine, fixedExecutionProvider, isProvider, isHarnessReview, NODE_PROVIDERS, upstreamNodeIds } from "@/utils/nodeExecution";
 import { useOutputPanelStore } from "@/store/outputPanelStore";
 import { useMonitorStore } from "@/store/monitorStore";
 import { MarkdownPreview } from "@/components/OutputViewer";
@@ -228,9 +228,11 @@ export default function NodeInspector({ view = "props" }: { view?: InspectorView
   const isTestNode = node.type === "test";
   const hasExecutionEngine = isCodeNode || isCodeAnalysisNode;
   const configuredProvider = isProvider(node.data?.provider) ? node.data.provider : undefined;
-  const effectiveProvider = hasExecutionEngine ? fixedExecutionProvider(executionEngine) : configuredProvider ?? globalProvider;
-  const defaultModel = globalModels[effectiveProvider] || DEFAULT_MODELS[effectiveProvider];
-  const modelOverride = typeof node.data?.model === "string" ? node.data.model : "";
+  const harnessReview = isHarnessReview(node);
+  const usesHarness = (hasExecutionEngine && executionEngine === "deepseek-harness") || harnessReview;
+  const effectiveProvider = usesHarness ? "deepseek" : hasExecutionEngine ? fixedExecutionProvider(executionEngine) : configuredProvider ?? globalProvider;
+  const defaultModel = usesHarness ? "" : globalModels[effectiveProvider] || DEFAULT_MODELS[effectiveProvider];
+  const modelOverride = !usesHarness && typeof node.data?.model === "string" ? node.data.model : "";
   const showModelConfig = !["tool", "test", "subgraph_input", "subgraph_output", "filescope", "memory"].includes(node.type);
   const canBeReview = isTaskNode || node.type === "prompt";
   const reviewTarget = canBeReview && typeof node.data?.reviewTargetNodeId === "string" ? node.data.reviewTargetNodeId : "";
@@ -460,32 +462,33 @@ export default function NodeInspector({ view = "props" }: { view?: InspectorView
                       disabled={runningId !== null}>
                       <option value="native-tools">Native Tools (DeepSeek)</option>
                       <option value="codex-code">Codex CLI (read-only)</option>
+                      <option value="deepseek-harness">DeepSeek Harness (dsh CLI, read-only)</option>
                     </select>
                   </label>
                 ) : null}
                 <label className="min-w-44 flex-1">
                   <span className="text-[10px] text-zinc-500">Provider</span>
                   <select aria-label="Node Provider" className="mag-input mt-0.5 w-full px-2 py-1 text-xs"
-                    value={hasExecutionEngine ? effectiveProvider : configuredProvider ?? ""}
-                    disabled={runningId !== null || hasExecutionEngine}
+                    value={hasExecutionEngine || harnessReview ? effectiveProvider : configuredProvider ?? ""}
+                    disabled={runningId !== null || hasExecutionEngine || harnessReview}
                     onChange={(e) => useGraphStore.getState().patchNodeData(node.id, {
                       provider: (e.target.value || undefined) as Provider | undefined,
                       model: undefined,
                     })}>
-                    {!hasExecutionEngine ? <option value="">Global default ({globalProvider})</option> : null}
+                    {!hasExecutionEngine && !harnessReview ? <option value="">Global default ({globalProvider})</option> : null}
                     {NODE_PROVIDERS.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
                   </select>
                 </label>
                 <label className="min-w-64 flex-1">
                   <span className="text-[10px] text-zinc-500">Model override</span>
                   <input aria-label="Model override" className="mag-input mt-0.5 w-full px-2 py-1 font-mono text-xs"
-                    value={modelOverride} placeholder={defaultModel || "CLI configured default"}
-                    disabled={runningId !== null}
+                    value={modelOverride} placeholder={usesHarness ? "DSH headless profile default" : defaultModel || "CLI configured default"}
+                    disabled={runningId !== null || usesHarness}
                     onChange={(e) => useGraphStore.getState().patchNodeData(node.id, { model: e.target.value || undefined })}/>
                 </label>
               </div>
               <div className="text-[10px] text-zinc-600">
-                {hasExecutionEngine ? "Provider follows the execution engine. Leave Model blank to inherit its configured default." : "Overrides apply to this node only. Leave blank to inherit global settings."}
+                {usesHarness ? "Model routing follows the DSH headless profile. MAG supplies the DeepSeek API key or DSH uses its local environment. GUI / CC Switch settings must be synchronized to the headless profile; no key is saved in the graph." : hasExecutionEngine ? "Provider follows the execution engine. Leave Model blank to inherit its configured default." : "Overrides apply to this node only. Leave blank to inherit global settings."}
               </div>
             </div>
           ) : null}
@@ -505,12 +508,28 @@ export default function NodeInspector({ view = "props" }: { view?: InspectorView
                     onChange={(e) => useGraphStore.getState().patchNodeData(node.id, {
                       reviewTargetNodeId: e.target.value || undefined,
                       maxReviewRetries: e.target.value ? reviewRetries : undefined,
+                      reviewEngine: e.target.value ? node.data?.reviewEngine : undefined,
                     })}>
                     <option value="">Disabled — ordinary AI node</option>
                     {!validReviewTarget ? <option value={reviewTarget}>Invalid / disconnected target ({reviewTarget})</option> : null}
                     {reviewCandidates.map((target) => <option key={target.id} value={target.id}>{target.title} ({target.id.slice(0, 8)})</option>)}
                   </select>
                 </label>
+                {reviewTarget ? (
+                  <label className="min-w-48">
+                    <span className="text-[10px] text-zinc-500">Review Engine</span>
+                    <select aria-label="Review Engine" className="mag-input mt-0.5 w-full px-2 py-1 text-xs"
+                      value={harnessReview ? "deepseek-harness" : ""}
+                      disabled={runningId !== null}
+                      onChange={(e) => useGraphStore.getState().patchNodeData(node.id, {
+                        reviewEngine: e.target.value || undefined,
+                        model: undefined,
+                      })}>
+                      <option value="">Node Provider (API / Local CLI)</option>
+                      <option value="deepseek-harness">DeepSeek Harness (dsh CLI, read-only)</option>
+                    </select>
+                  </label>
+                ) : null}
                 {reviewTarget ? (
                   <label className="min-w-32">
                     <span className="text-[10px] text-zinc-500">Max retries</span>
@@ -635,7 +654,7 @@ export default function NodeInspector({ view = "props" }: { view?: InspectorView
                       className="mag-button mag-button-primary"
                       onClick={() => runCode(node.id)}
                       disabled={runningId !== null || !projectDir}
-                      title={!projectDir ? "请先在工具栏点 📁 选择工程目录" : executionEngine === "claude-code" ? "Claude Code Execution Runner" : executionEngine === "codex-code" ? "Codex CLI Execution Runner" : "MAG Native Execution Runner"}
+                      title={!projectDir ? "请先在工具栏点 📁 选择工程目录" : executionEngine === "claude-code" ? "Claude Code Execution Runner" : executionEngine === "codex-code" ? "Codex CLI Execution Runner" : executionEngine === "deepseek-harness" ? "DeepSeek Harness Execution Runner" : "MAG Native Execution Runner"}
                     >
                       ⚡ Execution
                     </button>
@@ -756,6 +775,7 @@ export default function NodeInspector({ view = "props" }: { view?: InspectorView
                     <option value="native-tools">Native Tools</option>
                     <option value="claude-code">Claude Code</option>
                     <option value="codex-code">Codex CLI</option>
+                    <option value="deepseek-harness">DeepSeek Harness (dsh CLI)</option>
                   </select>
                 </label>
                 <span className="pb-1 text-[10px] text-zinc-600">
@@ -763,7 +783,9 @@ export default function NodeInspector({ view = "props" }: { view?: InspectorView
                     ? "Calls local Claude Code CLI; file scope is checked after the run."
                     : executionEngine === "codex-code"
                       ? "Calls local Codex CLI (workspace-write). File scope is checked after execution; use an isolated working copy."
-                      : "Uses MAG controlled DeepSeek tools with enforced file scope."}
+                      : executionEngine === "deepseek-harness"
+                        ? "Calls local dsh headless (workspace-write). File scope is checked after execution; use an isolated working copy."
+                        : "Uses MAG controlled DeepSeek tools with enforced file scope."}
                 </span>
               </div>
               <div className="flex items-center gap-2">

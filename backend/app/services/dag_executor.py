@@ -291,7 +291,9 @@ class Workflow:
         elif node.type == "analysis":
             engine = str(node.data.get("executionEngine") or "native-tools")
             if engine == "claude-code":
-                raise WorkflowError(node.id, "Analysis is read-only; choose Native Tools or Codex Code.")
+                raise WorkflowError(node.id, "Analysis is read-only; choose Native Tools, DeepSeek Harness or Codex Code.")
+        elif _review_target(node) and node.data.get("reviewEngine") == "deepseek-harness":
+            engine = "deepseek-harness"
         if engine and engine not in ENGINE_PROVIDER:
             raise WorkflowError(node.id, f"Unknown execution engine: {engine}")
         chosen = ENGINE_PROVIDER[engine] if engine else str(node.data.get("provider") or self.provider)
@@ -299,7 +301,9 @@ class Workflow:
             raise WorkflowError(node.id, f"Unknown provider: {chosen}")
         model = node.data.get("model")
         if not isinstance(model, str) or not model.strip():
-            model = self.model if chosen == self.provider and self.model else DEFAULT_MODELS.get(chosen)
+            # The DSH headless profile owns its provider/model route. Do not
+            # inject the global DeepSeek API model into that configured profile.
+            model = None if engine == "deepseek-harness" else (self.model if chosen == self.provider and self.model else DEFAULT_MODELS.get(chosen))
         return chosen, model, engine
 
     def key(self, provider: str) -> str | None:
@@ -364,7 +368,7 @@ class Workflow:
                     project_dir=project, file_scope_allow=node.fileScope.allow, file_scope_deny=node.fileScope.deny,
                     parent_outputs=inputs if node.contextMode == "inherit" else None, user_prompt=user_prompt,
                     context_mode=node.contextMode, memory_text=mem, system_prompt=node.systemPrompt,
-                    resume_session_id=r.session_id if engine == "codex-code" and feedback else None,
+                    resume_session_id=r.session_id if engine in {"codex-code", "deepseek-harness"} and feedback else None,
                 )
                 async for chunk in stream:
                     marker = split_code_marker(chunk)
@@ -445,13 +449,13 @@ class Workflow:
                         + (evidence or "")
                     )
                 mem = read_memory(self.project_path, node.memoryRef) if node.contextMode == "inherit" else None
-                if is_review and chosen == "local-codex":
+                if is_review and (chosen == "local-codex" or engine == "deepseek-harness"):
                     # A mature reviewer can read the real workspace with a read-only
                     # sandbox, rather than judging solely from an implementer's summary.
                     project = self.require_project(node)
                     last_text = ""
                     async for chunk in run_code_operator(
-                        execution_engine="codex-code", read_only=True, provider=chosen, model=model,
+                        execution_engine=engine if engine == "deepseek-harness" else "codex-code", read_only=True, provider=chosen, model=model, api_key=self.key(chosen),
                         node_title=node.title, node_type=node.type, node_purpose=_node_purpose(node),
                         project_dir=project, file_scope_allow=node.fileScope.allow, file_scope_deny=node.fileScope.deny,
                         parent_outputs=inputs, user_prompt=user_prompt, context_mode="inherit",
@@ -466,7 +470,7 @@ class Workflow:
                             append(chunk)
                             if chunk.strip():
                                 last_text = chunk
-                    # Codex JSONL emits each completed agent_message separately.
+                    # Mature CLI adapters may emit intermediate text.
                     # Only the final completed message is treated as the verdict.
                     r.output = last_text
                 else:
