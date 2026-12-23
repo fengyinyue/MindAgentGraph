@@ -75,3 +75,21 @@ dsh --profile headless --permission-mode workspace-write --approval-policy never
 DSH 新增验证：16 项 adapter 测试 + 3 项 API/DAG 集成测试（总计 76 项），含真实测试替身 CLI 子进程、首次失败 → 审核拒绝 → 原 Session 续跑 → pytest 通过 → 新只读审核 Session 通过。另通过真实 Chromium/Vite 交互烟测（mock SSE 响应），确认三个入口、Key 不存入图、模型继承不干扰 headless profile；前端类型检查和生产构建通过。
 
 补充真实 CLI 验证（Linux，官方 npm `@deepseek-ai/dsh@0.3.0-rc.4`，隔离 DSH_HOME）：实际安装并启动 dsh headless，通过本地确定性 OpenAI-compatible 测试服务返回工具调用，官方 Harness workspace-write sandbox 真正执行 write 工具，令独立测试文件内容从 before 变为指定内容；MAG 收到 tool_call/result、实际 files/diff、真实 Session ID、step usage 和 completed final，进程退出码为 0。随后以原 Session ID、read-only 再次启动并成功续跑，返回完成结果，未修改文件，进程退出码为 0。保留 Harness 工具集（23 项声明），不使用空工具开关、不绕过权限。测试模型响应为确定性替身，未进行付费或真实 DeepSeek 模型推理，也未验证 Windows 沙箱。
+
+### 真实模型端到端验证（2026-12-23，Linux）
+
+使用官方 `dsh 0.3.0-rc.4`、默认 headless `deepseek-official/deepseek-flash` 模型以及官方 Messages API（`https://api.deepseek.com/anthropic`）。以独立 Git 工作副本运行现有 `agent-dsh-repair.mag` 的真实 DAG，返工上限 1 次；没有使用模型替身。
+
+| 检查 | 实际结果 |
+|---|---|
+| 基线 pytest | 9 failed, 1 passed |
+| 需求 / 只读分析 / 实施 / 确定性测试 / 独立审核 | 5 个节点全部通过，首次执行即通过 |
+| 工具调用与结果 | 21 对真实事件；分析读取、实施编辑并运行命令、审核读取及检验 |
+| 文件范围 | 仅 `calculator.py` 修改；原测试 SHA-256 不变 |
+| 独立复检 | 10 passed，退出码 0 |
+| 完整 DAG 耗时 | 37.5 秒（不含安装和预检） |
+| 用量统计 | 12 个实际模型 step usage 事件 |
+
+实现采用整数分、向下取整折扣及非法参数验证。审核节点完成，DAG 无失败或暂停；这次不需要返工。官方 Messages 路由的 base URL 含 `/anthropic`，不应将 OpenAI 兼容根地址直接覆盖为官方 Messages 根地址，否则可能返回 404。
+
+本次真实验证针对小型合成 Python 用例，不等于 Windows 客户端、生产 UE 项目或多模型 Agent 能力对比已经验收。真实模型触发的返工仍未验证（确定性返工回归与实际 CLI Session 续跑另见上文）。凭据仅用于临时进程，不进入图、仓库或测试报告；隔离会话目录已清理。
