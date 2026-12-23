@@ -117,6 +117,7 @@ export interface RunRecord {
   durationMs?: number;
   usageEvents?: number;
   cachedInputTokens?: number;
+  validationOutcome?: "passed" | "rejected";
   /** 1-based attempt in a DAG run; a review retry is a separate record. */
   attempt?: number;
   dagRunId?: string;

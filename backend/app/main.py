@@ -33,7 +33,7 @@ logging.getLogger("mag").setLevel(_log_level)
 logging.getLogger("mag").addHandler(_log_handler)
 logging.getLogger("mag").propagate = False
 
-from app.schemas import HealthResponse, PlanRequest, RunNodeRequest, CodeRunRequest, CodeAnalysisRequest, CodeCancelRequest, ToolSequenceRequest, Graph, RunDagRequest, ExpandPlanRequest, ExpandModulesRequest, ProjectScanRequest, ProjectScanResult, GraphEditRequest, GraphEditResult
+from app.schemas import HealthResponse, PlanRequest, RunNodeRequest, CodeRunRequest, CodeAnalysisRequest, CodeCancelRequest, ToolSequenceRequest, Graph, RunDagRequest, AgentPlanRequest, ExpandPlanRequest, ExpandModulesRequest, ProjectScanRequest, ProjectScanResult, GraphEditRequest, GraphEditResult
 from app.services.planner import expand_plan, expand_modules, plan_graph
 from app.services.graph_chat import edit_graph_with_chat, stream_graph_chat_reply
 from app.services.project_scanner import scan_project
@@ -43,6 +43,7 @@ from app.services.memory import read_memory, write_memory
 from app.services.operator_runner import run_code_operator
 from app.services.dag_executor import run_dag_stream
 from app.services.agent_registry import capabilities
+from app.services.agent_planner import create_agent_plan
 
 app = FastAPI(title="MindAgentGraph Backend", version="0.1.0")
 
@@ -469,6 +470,20 @@ async def run_tool_sequence(req: ToolSequenceRequest) -> StreamingResponse:
 @app.get("/agents/capabilities")
 async def agent_capabilities():
     return {"agents": capabilities()}
+
+
+@app.post("/agents/plan")
+async def agent_plan(req: AgentPlanRequest,
+                     x_provider_key: Annotated[Optional[str], Header(alias="X-Provider-Key")] = None):
+    try:
+        return await create_agent_plan(req, x_provider_key)
+    except ValueError as exc:
+        safe = str(exc).replace(x_provider_key, "[redacted]") if x_provider_key else str(exc)
+        raise HTTPException(status_code=400, detail=safe) from None
+    except TimeoutError:
+        raise HTTPException(status_code=504, detail="Read-only planning timed out. No graph was applied.") from None
+    except Exception:
+        raise HTTPException(status_code=502, detail="Planning agent failed or could not authenticate; no graph was applied.") from None
 
 
 @app.post("/run/dag")

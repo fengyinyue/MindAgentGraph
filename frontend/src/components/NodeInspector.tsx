@@ -1203,6 +1203,7 @@ export default function NodeInspector({ view = "props" }: { view?: InspectorView
                   <span className="ml-2">{new Date(run.startedAt).toLocaleTimeString()}</span>
                   {run.durationMs !== undefined ? <span className="ml-2">{(run.durationMs / 1000).toFixed(1)}s</span> : null}
                   {run.usageEvents ? <span className="ml-2">{run.inputTokens ?? "?"} in / {run.outputTokens ?? "?"} out</span> : null}
+                  {run.validationOutcome && <span className={run.validationOutcome === "passed" ? "ml-2 text-emerald-400" : "ml-2 text-amber-400"}>{run.validationOutcome === "passed" ? "验收通过" : "验收退回"}</span>}
                   {run.routingReason && <div className="text-zinc-500 mt-0.5">{run.routingReason}</div>}
                   {run.diff ? <span className="ml-2 text-emerald-400">diff</span> : null}
                 </div>

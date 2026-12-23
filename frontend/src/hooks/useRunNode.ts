@@ -8,6 +8,7 @@ import { useSkillStore } from "@/store/skillStore";
 import { useGraphStore } from "@/store/graphStore";
 import { useKeyStore } from "@/store/keyStore";
 import { useMonitorStore } from "@/store/monitorStore";
+import { useDispatchHistoryStore } from "@/store/dispatchHistoryStore";
 import { useProviderStore } from "@/store/providerStore";
 import { parseConfirmationRequest } from "@/utils/confirmation";
 import { materializeTraceNodes } from "@/utils/traceNodes";
@@ -1474,7 +1475,7 @@ export function useRunNode() {
       return false;
     }
     if (projectRequired && !window.confirm(
-      `执行 DAG 将在以下工程目录运行代码代理和测试，可能实际修改文件。审核失败时可能按节点设置自动返工。\n\n${state.projectDir}\n\n${dispatchPolicy ? `智能调度将覆盖 Analysis / Execution / Review Gate 的执行器，允许这些引擎读取任务上下文：${dispatchPolicy.engines.join(" → ")}；最多 ${dispatchPolicy.maxAgentAttempts} 次 Agent 节点启动（不等于费用上限）。\n\n` : ""}请确认已备份或使用隔离工作副本，继续？`,
+      `执行 DAG 将在以下工程目录运行代码代理和测试，可能实际修改文件。审核失败时可能按节点设置自动返工。\n\n${state.projectDir}\n\n${dispatchPolicy ? `智能调度将覆盖 Analysis / Execution / Review Gate 的执行器，允许这些引擎读取任务上下文：${dispatchPolicy.engines.join(" → ")}；策略：${dispatchPolicy.strategy === "validated" ? "按已验收历史进行排序" : "手动优先级"}；最多 ${dispatchPolicy.maxAgentAttempts} 次 Agent 节点启动（不等于费用上限）。\n\n` : ""}请确认已备份或使用隔离工作副本，继续？`,
     )) return false;
     const runId = crypto.randomUUID();
     const ctrl = new AbortController();
@@ -1590,6 +1591,13 @@ export function useRunNode() {
               inputTokens: metrics.inputTokens, outputTokens: metrics.outputTokens,
               cachedInputTokens: metrics.cachedInputTokens,
             });
+          },
+          onValidation: (nodeId, attempt, outcome) => {
+            const record = attemptRecords.get(nodeId);
+            if (!record || record.attempt !== attempt) return;
+            updateLatestRecord(nodeId, { validationOutcome: outcome });
+            const saved = getNode(nodeId)?.runHistory?.find(x => x.id === record.id);
+            if (saved) useDispatchHistoryStore.getState().record(saved, outcome);
           },
           onLog: (entry) => useMonitorStore.getState().addLog({
             level: entry.level ?? "info", source: "dag",

@@ -795,6 +795,19 @@ def _tool_mkdir(project_dir: str, args: dict[str, Any], allow: list[str], deny: 
     return {"path": rel, "created": not existed, "affectedFiles": []}
 
 
+def _targeted_pytest(tokens: tuple[str, ...]) -> bool:
+    # A user-approved direct relative test file, no flags or shell expansion.
+    for prefix in (("pytest",), ("python", "-m", "pytest"), ("uv", "run", "pytest")):
+        if tokens[:len(prefix)] != prefix or len(tokens) != len(prefix) + 1:
+            continue
+        file = tokens[-1]
+        parts = file.split("/")
+        if not all(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", part) and part != ".." for part in parts):
+            return False
+        return bool(re.fullmatch(r"(?:test_[A-Za-z0-9_.-]+|[A-Za-z0-9_.-]+_test)\.py", parts[-1]))
+    return False
+
+
 def _parse_allowed_command(command: str) -> tuple[list[str], tuple[str, ...]]:
     if not command.strip():
         raise ValueError("run_command command is required")
@@ -811,7 +824,7 @@ def _parse_allowed_command(command: str) -> tuple[list[str], tuple[str, ...]]:
     if not tokens:
         raise ValueError("run_command command is required")
     normalized = tuple("npm" if token.lower() == "npm.cmd" else token for token in tokens)
-    if normalized not in RUN_COMMAND_ALLOWLIST:
+    if normalized not in RUN_COMMAND_ALLOWLIST and not _targeted_pytest(normalized):
         raise ValueError(f"command is not whitelisted: {command}. Allowed: {_allowed_run_commands_text()}")
     argv = list(normalized)
     if os.name == "nt" and argv[0] == "npm":
@@ -822,6 +835,11 @@ def _parse_allowed_command(command: str) -> tuple[list[str], tuple[str, ...]]:
 async def _tool_run_command(project_dir: str, args: dict[str, Any]) -> dict[str, Any]:
     command = str(args.get("command") or "")
     argv, normalized = _parse_allowed_command(command)
+    if _targeted_pytest(normalized):
+        project_root = os.path.realpath(project_dir)
+        target = os.path.realpath(os.path.join(project_root, normalized[-1]))
+        if os.path.commonpath([project_root, target]) != project_root or not os.path.isfile(target):
+            raise ValueError("Targeted pytest file must exist inside the selected project.")
     timeout = int(args.get("timeoutSeconds") or RUN_COMMAND_DEFAULT_TIMEOUT)
     timeout = max(1, min(timeout, RUN_COMMAND_MAX_TIMEOUT))
     started = datetime.now(timezone.utc)

@@ -18,7 +18,7 @@ from app.services.memory import read_memory, write_memory
 from app.services.runner import run_node_stream
 from app.services.operator_runner import ENGINE_PROVIDER, run_code_operator, run_test_operator, split_code_marker
 from app.services.planner import DEFAULT_MODELS, DEFAULT_PROVIDER
-from app.services.agent_registry import REGISTRY, available, choose_agent, NoEligibleAgent
+from app.services.agent_registry import REGISTRY, available, choose_agent, NoEligibleAgent, evidence_order
 
 
 def sse(event: str, data: object) -> str:
@@ -293,6 +293,11 @@ class Workflow:
             e for e in dict.fromkeys(dispatch_policy.engines)
             if available(REGISTRY[e], has_deepseek_key=bool(self.key("deepseek")))
         } if dispatch_policy else set()
+        self.code_order: list[str] = list(dict.fromkeys(dispatch_policy.engines)) if dispatch_policy else []
+        self.rank_reason: str | None = None
+        if dispatch_policy and dispatch_policy.strategy == "validated":
+            self.code_order, self.rank_reason = evidence_order(
+                self.code_order, self.readiness, dispatch_policy.history, dispatch_policy.rates)
 
     def role(self, node: Node) -> str | None:
         if node.type in {"code", "analysis"}:
@@ -311,8 +316,10 @@ class Workflow:
                 engine = "codex-code"
             return chosen, model, engine, None
         try:
-            cap, reason = choose_agent(list(dict.fromkeys(self.dispatch_policy.engines)), role,
-                                       self.readiness, prior=prior, reviewer_of=reviewer_of)
+            ordered = self.code_order if role == "code" else list(dict.fromkeys(self.dispatch_policy.engines))
+            cap, reason = choose_agent(ordered, role, self.readiness, prior=prior, reviewer_of=reviewer_of)
+            if role == "code" and self.rank_reason:
+                reason += " · " + self.rank_reason
         except NoEligibleAgent as exc:
             raise WorkflowError(node.id, str(exc)) from exc
         model = DEFAULT_MODELS.get(cap.provider) if cap.id == "native-tools" else None
@@ -644,6 +651,11 @@ class Workflow:
                 raise WorkflowError(None, "Review gate dependencies create a cycle.")
             check |= ready
         if self.dispatch_policy:
+            min_agents = sum(n.type not in {"test","tool","subgraph","subgraph_input","subgraph_output","asset","filescope","memory"}
+                             and not (n.type == "planning" and any(child.parentId == n.id for child in all_nodes))
+                             for n in nodes)
+            if self.agent_attempts + min_agents > self.dispatch_policy.maxAgentAttempts:
+                raise WorkflowError(None, f"Agent attempt budget too small for this graph: at least {min_agents} additional launches required.")
             # Refuse before the first write if a role in this DAG has no
             # available authorized executor. No silent fallback to other APIs.
             for n in nodes:
@@ -685,7 +697,14 @@ class Workflow:
                                      outer_nodes=all_nodes, outer_links=all_links, reviewer_of=results[target].engine)
                 results[i] = rv
                 failed_tests = [by_id[k].title for k in region if results[k].test_failed]
-                if rv.review and rv.review["passed"] and not failed_tests:
+                approved = bool(rv.review and rv.review["passed"] and not failed_tests)
+                if rv.review is not None and any(by_id[k].type == "test" for k in region):
+                    # Only actual review + deterministic test evidence counts;
+                    # execution completed != correct implementation.
+                    self.emit("validation", {"nodeId":target, "attempt":self.attempts.get(target,0),
+                                             "outcome":"passed" if approved else "rejected",
+                                             "engine":results[target].engine})
+                if approved:
                     self.log(n, "APPROVED", "独立审核通过")
                     return
                 feedback = (rv.review or {}).get("feedback") or "Review rejected."

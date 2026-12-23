@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
-import { getAgentCapabilities, type AgentCapability, type DispatchPolicy } from "@/api/backend";
+import { useEffect, useRef, useState } from "react";
+import { createAgentPlan, getAgentCapabilities, type AgentCapability, type DispatchPolicy, type AgentPlanInput, type AgentPlanResult, type AgentRate } from "@/api/backend";
 import { useGraphStore } from "@/store/graphStore";
 import { useKeyStore } from "@/store/keyStore";
+import { useDispatchHistoryStore } from "@/store/dispatchHistoryStore";
 import type { CodeExecutionEngine, Graph, NodeBase } from "@shared/types";
 
 const TESTS = ["python -m pytest", "uv run pytest", "npm test", "npm run test", "npm run build", "tsc --noEmit"];
@@ -46,6 +47,18 @@ export default function DispatchPanel({ onClose, onRun }: {
   const [scope, setScope] = useState("");
   const [test, setTest] = useState(TESTS[0]);
   const [retries, setRetries] = useState(1);
+  const [strategy, setStrategy] = useState<"priority" | "validated">("priority");
+  const [rateDrafts, setRateDrafts] = useState<Partial<Record<CodeExecutionEngine,{input:string;output:string}>>>({});
+  const [planner, setPlanner] = useState<CodeExecutionEngine>("deepseek-harness");
+  const [approvedTests, setApprovedTests] = useState("python -m pytest");
+  const [moduleLimit,setModuleLimit] = useState(4);
+  const [planning,setPlanning] = useState(false);
+  const [planError,setPlanError] = useState("");
+  const [planned,setPlanned] = useState<{input: AgentPlanInput; result:AgentPlanResult} | null>(null);
+  const previewRef=useRef<HTMLDivElement>(null);
+  useEffect(()=>{if(planned)previewRef.current?.scrollIntoView({block:"nearest"});},[planned]);
+  const evidence=useDispatchHistoryStore(s=>s.evidence);
+  const clearEvidence=useDispatchHistoryStore(s=>s.clear);
   const nodes = useGraphStore(s => s.nodes);
   const projectDir = useGraphStore(s => s.projectDir);
   const keyConfigured = !!useKeyStore(s => s.keys.deepseek);
@@ -61,6 +74,38 @@ export default function DispatchPanel({ onClose, onRun }: {
   const approvedAgents = agents.filter(a => checked.includes(a.id) && eligible(a));
   const covers = ["analysis", "code", "review"].every(role => approvedAgents.some(a => a.roles.includes(role as AgentCapability["roles"][number])));
   const paths = scope.split(/[\n,]/).map(p => p.trim()).filter(Boolean);
+  const plannerOptions = approvedAgents.filter(a=>a.roles.includes("analysis")&&a.roles.includes("review"));
+  const planningTests = approvedTests.split("\n").map(s=>s.trim()).filter(Boolean);
+  const activePlanner = plannerOptions.some(a=>a.id===planner) ? planner : plannerOptions[0]?.id;
+  const rates: Partial<Record<CodeExecutionEngine,AgentRate>> = {};
+  for(const id of checked){
+    const d=rateDrafts[id];
+    if(d && d.input.trim()!=="" && d.output.trim()!=="" && [Number(d.input),Number(d.output)].every(v=>Number.isFinite(v)&&v>=0&&v<=10000))
+      rates[id]={inputPerMillion:Number(d.input),outputPerMillion:Number(d.output)};
+  }
+  const policy: DispatchPolicy = {engines:checked,maxAgentAttempts:budget,strategy,
+    ...(strategy==="validated" ? {history:evidence.map(({id: _id,...other})=>other),rates} : {})};
+  const generatePlan = async () => {
+    if(!projectDir || !activePlanner || !goal.trim() || !paths.length || !planningTests.length) return;
+    const input: AgentPlanInput={projectDir,goal:goal.trim(),plannerEngine:activePlanner,allowedFiles:paths,testCommands:planningTests,
+      finalTestId:planningTests.length-1,maxModules:moduleLimit,maxReviewRetries:retries};
+    if(!window.confirm(`使用 ${activePlanner} 只读规划工程 ${projectDir}？此操作会向该 Agent 提供需求和可读取的工程内容，可能消耗模型额度，但只生成计划，不运行测试或修改文件。`))return;
+    setPlanning(true);setPlanError("");setPlanned(null);
+    try {
+      const result=await createAgentPlan(input,useKeyStore.getState().keys.deepseek);
+      setPlanned({input,result});
+    }catch(e){setPlanError(e instanceof Error?e.message:String(e));}
+    finally{setPlanning(false);}
+  };
+  const applyPlan = () => {
+    if(!planned)return;
+    const state=useGraphStore.getState();
+    if(state.projectDir!==planned.input.projectDir){setPlanError("工程目录已变更，请重新规划。");return;}
+    if(state.nodes.length&&!window.confirm("应用计划将替换当前画布；尚未保存的改动将丢失。继续？"))return;
+    state.setProjectPath(null);state.setProjectMeta(null);state.setGraph(planned.result.graph);
+    setBudget(v=>Math.max(v,planned.result.plan.modules.length*3));
+    setPlanned(null);
+  };
   const stats = (id: CodeExecutionEngine) => {
     const r = records.filter(x => x.executionEngine === id && x.status !== "running");
     const durations = r.filter(x => typeof x.durationMs === "number");
@@ -84,11 +129,11 @@ export default function DispatchPanel({ onClose, onRun }: {
     state.setGraph(repairGraph(goal.trim(), paths, test, retries));
   };
   return (
-    <div className="fixed inset-0 z-50 bg-black/65 flex items-center justify-center p-4" onClick={onClose}>
+    <div className="fixed inset-0 z-50 bg-black/65 flex items-center justify-center p-4" onClick={()=>{if(!planning)onClose();}}>
       <section role="dialog" aria-modal="true" aria-label="智能调度" className="w-full max-w-3xl max-h-[92vh] overflow-y-auto bg-panel border border-zinc-700 rounded-xl p-5 shadow-2xl text-sm text-zinc-200" onClick={e=>e.stopPropagation()}>
-        <header className="flex items-center justify-between mb-3">
+        <header className="sticky top-0 z-10 bg-panel py-1 flex items-center justify-between mb-3">
           <div><h2 className="text-lg font-semibold">智能调度 · Agent Registry</h2><p className="text-xs text-zinc-400">选择本次可用的引擎并指定优先级；不更改原节点配置。</p></div>
-          <button className="mag-button" onClick={onClose} aria-label="关闭">×</button>
+          <button className="mag-button" disabled={planning} onClick={onClose} aria-label="关闭">×</button>
         </header>
         <div className="flex items-center gap-3 mb-2"><button className="mag-button" onClick={refresh} disabled={loading}>重新检测</button><span className="text-xs text-zinc-500">可用仅代表 CLI 已发现或 API Key 已配置，不保证登录和额度。</span></div>
         {error && <p className="text-red-300">{error}</p>}
@@ -110,9 +155,19 @@ export default function DispatchPanel({ onClose, onRun }: {
         </div>
         <div className="my-4 border-t border-zinc-700 pt-3">
           <label className="flex items-center gap-3">本次 Agent 节点启动预算 <input aria-label="Agent 启动预算" className="mag-input w-20" type="number" min={1} max={100} value={budget} onChange={e=>setBudget(Number(e.target.value))}/></label>
+          <label className="block mt-3">调度策略 <select aria-label="调度策略" className="mag-input ml-2" value={strategy} onChange={e=>setStrategy(e.target.value as "priority"|"validated")}><option value="priority">人工优先级</option><option value="validated">按已验收历史自适应</option></select></label>
+          {strategy==="validated"&&<div className="mt-2 text-xs border border-zinc-700 rounded p-3">
+            <p className="text-zinc-400">仅依据真实测试+独立审核的已验收写入尝试。每个候选至少 3 条，数据不足保留优先级；质量优先，再看可比费用估算及耗时。</p>
+            <p className="mt-1">本机无内容统计：{evidence.length} 条 <button className="mag-button ml-2" onClick={()=>{if(window.confirm("清空本机调度统计？不会删除图文件。"))clearEvidence();}}>清空统计</button></p>
+            {checked.map(id=><div key={id} className="flex flex-wrap items-center gap-1 mt-2 text-zinc-400"><span className="w-40">{id} · {evidence.filter(e=>e.engine===id&&e.outcome==="passed").length}/{evidence.filter(e=>e.engine===id).length} 验收</span>
+              <input aria-label={`${id} 输入价格`} className="mag-input w-24" type="number" min="0" step="0.01" placeholder="输入 USD/M" value={rateDrafts[id]?.input??""} onChange={e=>setRateDrafts(s=>({...s,[id]:{...s[id],output:s[id]?.output??"",input:e.target.value}}))}/>
+              <input aria-label={`${id} 输出价格`} className="mag-input w-24" type="number" min="0" step="0.01" placeholder="输出 USD/M" value={rateDrafts[id]?.output??""} onChange={e=>setRateDrafts(s=>({...s,[id]:{...s[id],input:s[id]?.input??"",output:e.target.value}}))}/>
+            </div>)}
+            <p className="mt-2 text-zinc-500">费率可留空；仅按上报输入/输出 Token 估算，不含缓存差异、订阅费用或账单保证。</p>
+          </div>}
           <p className="text-xs text-zinc-400 mt-2">覆盖分析、实施、独立审核；审核不通过时按顺序升级，下一个引擎不会继承之前的 Session ID。其他文本节点仍用原有 Provider。预算限制启动次数，不是 Token 或金额硬上限。</p>
           {checked.length > 0 && !covers && <p className="text-amber-300 text-xs mt-2">当前选择缺少分析、实施或审核能力，完整修复流程不可运行。</p>}
-          <button className="mag-button mag-button-primary mt-3" disabled={!covers || !nodes.length || !projectDir || !Number.isInteger(budget) || budget<1 || budget>100 || loading} onClick={()=>onRun({engines:checked,maxAgentAttempts:budget})}>运行智能调度</button>
+          <button className="mag-button mag-button-primary mt-3" disabled={planning || !covers || !nodes.length || !projectDir || !Number.isInteger(budget) || budget<1 || budget>100 || loading} onClick={()=>onRun(policy)}>运行智能调度</button>
           {!projectDir && <span className="ml-2 text-xs text-amber-300">请先设置 Project Dir</span>}
         </div>
         <details className="border-t border-zinc-700 pt-3">
@@ -122,7 +177,26 @@ export default function DispatchPanel({ onClose, onRun }: {
           <label className="block mt-2">允许修改的文件或 glob<textarea className="mag-input w-full mt-1" rows={2} value={scope} onChange={e=>setScope(e.target.value)} placeholder="terrain_route.py（逗号或换行分隔）"/></label>
           <label className="block mt-2">实际测试<select className="mag-input ml-2" value={test} onChange={e=>setTest(e.target.value)}>{TESTS.map(t=><option key={t}>{t}</option>)}</select></label>
           <label className="block mt-2">最大返工次数<select className="mag-input ml-2" value={retries} onChange={e=>setRetries(Number(e.target.value))}>{[0,1,2,3].map(n=><option key={n} value={n}>{n}</option>)}</select></label>
-          <button className="mag-button mag-button-primary mt-3" disabled={!goal.trim() || paths.length===0} onClick={build}>生成五节点工作流</button>
+          <button className="mag-button mag-button-primary mt-3" disabled={planning || !goal.trim() || paths.length===0} onClick={build}>生成五节点工作流</button>
+          <div className="border-t border-zinc-700 mt-4 pt-3">
+            <h3 className="font-semibold">AI 多模块规划</h3>
+            <label className="block mt-2">规划 Agent <select className="mag-input ml-2" aria-label="规划 Agent" value={activePlanner??""} onChange={e=>setPlanner(e.target.value as CodeExecutionEngine)}><option value="" disabled>请选择已授权的只读 Agent</option>{plannerOptions.map(a=><option key={a.id} value={a.id}>{a.label}</option>)}</select></label>
+            <label className="block mt-2">批准的测试命令（每行一条，最后一条是全局验收）<textarea className="mag-input w-full mt-1" rows={3} aria-label="批准的测试命令" value={approvedTests} onChange={e=>setApprovedTests(e.target.value)} placeholder={"python -m pytest tests/test_road.py\npython -m pytest"}/></label>
+            <label className="block mt-2">最多模块 <select className="mag-input ml-2" value={moduleLimit} onChange={e=>setModuleLimit(Number(e.target.value))}>{[1,2,3,4,5,6,7,8].map(n=><option key={n}>{n}</option>)}</select></label>
+            <button className="mag-button mag-button-primary mt-3" disabled={planning||!activePlanner||!projectDir||!goal.trim()||!paths.length||!planningTests.length||!covers} onClick={()=>void generatePlan()}>{planning?"只读规划中…":"生成 AI 多模块计划"}</button>
+            {planError&&<p className="text-red-300 text-xs mt-2">{planError}</p>}
+            {planned&&<div ref={previewRef} className="mt-3 border border-accent/50 rounded-lg p-3">
+              <h4 className="font-medium">待审核计划 · {planned.result.plan.modules.length} 个模块</h4>
+              <p className="text-xs text-zinc-400">首次执行至少 {planned.result.plan.modules.length*3} 次 Agent 启动；规划调用单独计费。接受后预算至少设为该数值，仍需确认运行。</p>
+              <p className="mt-1 text-zinc-400 text-xs">{planned.result.plan.summary} · {(planned.result.durationMs/1000).toFixed(1)}s</p>
+              {planned.result.plan.modules.map(m=><div className="bg-canvas p-2 rounded mt-2 text-xs" key={m.id}>
+                <strong>{m.title}</strong><p>{m.objective}</p><p className="text-zinc-400">依赖：{m.dependsOn.join(", ")||"无"} · 文件：{m.fileIds.map(i=>planned.input.allowedFiles[i]).join(", ")}</p>
+                <p className="text-zinc-400">测试：{planned.input.testCommands[m.testId]} · 验收：{m.acceptance}</p>
+              </div>)}
+              <button className="mag-button mag-button-primary mt-3" onClick={applyPlan}>接受计划并生成 DAG</button>
+              <button className="mag-button ml-2" onClick={()=>setPlanned(null)}>拒绝计划</button>
+            </div>}
+          </div>
         </details>
       </section>
     </div>

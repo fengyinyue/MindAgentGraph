@@ -1,5 +1,5 @@
 from typing import Any, Literal, Optional
-from pydantic import BaseModel, Field, SecretStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 
 NodeType = Literal[
     "prompt", "planning", "subgraph", "subgraph_input", "subgraph_output", "memory", "filescope",
@@ -41,6 +41,7 @@ class RunRecord(BaseModel):
     durationMs: Optional[int] = None
     usageEvents: Optional[int] = None
     cachedInputTokens: Optional[int] = None
+    validationOutcome: Optional[Literal["passed", "rejected"]] = None
     error: Optional[str] = None
     changedFiles: list[str] = Field(default_factory=list)
     diff: Optional[str] = None
@@ -108,10 +109,27 @@ class RunNodeInput(BaseModel):
     systemPrompt: Optional[str] = None
 
 
+class AgentEvidence(BaseModel):
+    engine: CodeExecutionEngine
+    outcome: Literal["passed", "rejected"]
+    durationMs: Optional[int] = Field(default=None, ge=0, le=7_200_000)
+    inputTokens: Optional[int] = Field(default=None, ge=0, le=100_000_000)
+    outputTokens: Optional[int] = Field(default=None, ge=0, le=100_000_000)
+    cachedInputTokens: Optional[int] = Field(default=None, ge=0, le=100_000_000)
+
+
+class AgentRate(BaseModel):
+    inputPerMillion: float = Field(ge=0, le=10000, allow_inf_nan=False)
+    outputPerMillion: float = Field(ge=0, le=10000, allow_inf_nan=False)
+
+
 class DispatchPolicy(BaseModel):
     # Ordering is deliberate authorization, not a claim of measured quality.
     engines: list[CodeExecutionEngine] = Field(min_length=1, max_length=4)
     maxAgentAttempts: int = Field(default=12, ge=1, le=100, strict=True)
+    strategy: Literal["priority", "validated"] = "priority"
+    history: list[AgentEvidence] = Field(default_factory=list, max_length=120)
+    rates: dict[CodeExecutionEngine, AgentRate] = Field(default_factory=dict)
 
     @field_validator("engines")
     @classmethod
@@ -132,6 +150,18 @@ class RunDagRequest(BaseModel):
     dispatchPolicy: Optional[DispatchPolicy] = None
     allowCode: bool = False
     rootNodeId: Optional[str] = None
+
+
+class AgentPlanRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    projectDir: str = Field(min_length=1, max_length=4096)
+    goal: str = Field(min_length=1, max_length=12000)
+    plannerEngine: CodeExecutionEngine
+    allowedFiles: list[str] = Field(min_length=1, max_length=40)
+    testCommands: list[str] = Field(min_length=1, max_length=10)
+    finalTestId: int = Field(default=0, ge=0, le=9, strict=True)
+    maxModules: int = Field(default=4, ge=1, le=8, strict=True)
+    maxReviewRetries: int = Field(default=1, ge=0, le=3, strict=True)
 
 
 class RunNodeRequest(BaseModel):

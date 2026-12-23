@@ -87,3 +87,37 @@ def choose_agent(ordered: list[str], role: str, readiness: set[str], *,
         # outside explicitly approved choices; always start a new session.
         return eligible[0], f"Prior engine {prior} unavailable; choose authorized replacement"
     return eligible[0], f"First authorized available engine supporting {role}"
+
+
+def evidence_order(ordered: list[str], readiness: set[str], history, rates) -> tuple[list[str], str]:
+    """Opt-in stable ranking of code-capable engines. No cold-start guess.
+
+    Use verified review+test outcomes only. Compare estimates only when every
+    candidate has enough evidence and user rates for the reported token fields.
+    """
+    from statistics import median
+    candidates = [e for e in ordered if e in readiness and "code" in REGISTRY[e].roles]
+    samples = {e: [r for r in history if r.engine == e][-30:] for e in candidates}
+    if len(candidates) < 2 or any(len(samples[e]) < 3 for e in candidates):
+        return ordered, "Validated routing: insufficient comparable verified samples; preserve approved order"
+    quality = {e: (1 + sum(r.outcome == "passed" for r in samples[e]))/(2+len(samples[e])) for e in candidates}
+    times = {e: [r.durationMs for r in samples[e] if r.durationMs is not None] for e in candidates}
+    use_time = all(times[e] for e in candidates)
+    prices = {}
+    for e in candidates:
+        if e not in rates:
+            continue
+        rate = rates[e]
+        estimates = [(r.inputTokens*rate.inputPerMillion + r.outputTokens*rate.outputPerMillion)/1_000_000
+                     for r in samples[e] if r.inputTokens is not None and r.outputTokens is not None]
+        if len(estimates) >= 3:
+            prices[e] = median(estimates)
+    use_price = len(prices) == len(candidates)
+    # Quality is dominant at 0.1 buckets, then optional user rate-based
+    # estimate, then latency. Original approved order breaks all ties.
+    ranked = sorted(candidates, key=lambda e: (-round(quality[e]*10),
+                    prices[e] if use_price else 0,
+                    median(times[e]) if use_time else 0, ordered.index(e)))
+    rest = [e for e in ordered if e not in candidates]
+    detail = ", ".join(f"{e}: {sum(r.outcome=='passed' for r in samples[e])}/{len(samples[e])}" for e in ranked)
+    return ranked+rest, "Validated routing: " + detail + ("; user-rate estimates used" if use_price else "; cost unknown")

@@ -701,9 +701,23 @@ export interface AgentCapability {
   requiresApiKey: boolean;
 }
 
+export interface AgentEvidence {
+  engine: CodeExecutionEngine;
+  outcome: "passed" | "rejected";
+  durationMs?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  cachedInputTokens?: number;
+}
+
+export interface AgentRate { inputPerMillion: number; outputPerMillion: number }
+
 export interface DispatchPolicy {
   engines: CodeExecutionEngine[];
   maxAgentAttempts: number;
+  strategy?: "priority" | "validated";
+  history?: AgentEvidence[];
+  rates?: Partial<Record<CodeExecutionEngine, AgentRate>>;
 }
 
 export interface AgentMetrics {
@@ -722,6 +736,41 @@ export async function getAgentCapabilities(): Promise<AgentCapability[]> {
   const res = await fetch(`${url}/agents/capabilities`);
   if (!res.ok) throw new Error(`Agent registry HTTP ${res.status}`);
   return ((await res.json()) as { agents: AgentCapability[] }).agents;
+}
+
+export interface AgentPlanInput {
+  projectDir: string;
+  goal: string;
+  plannerEngine: CodeExecutionEngine;
+  allowedFiles: string[];
+  testCommands: string[];
+  finalTestId: number;
+  maxModules: number;
+  maxReviewRetries: number;
+}
+
+export interface AgentPlanResult {
+  graph: Graph;
+  engine: CodeExecutionEngine;
+  durationMs: number;
+  usage?: { events: number; inputTokens: number; outputTokens: number } | null;
+  plan: {
+    summary: string;
+    modules: { id: string; title: string; objective: string; acceptance: string; dependsOn: string[]; fileIds: number[]; testId: number }[];
+  };
+}
+
+export async function createAgentPlan(input: AgentPlanInput, apiKey?: string): Promise<AgentPlanResult> {
+  const url = await getBackendUrl();
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (apiKey && (input.plannerEngine === "deepseek-harness" || input.plannerEngine === "native-tools")) headers["X-Provider-Key"] = apiKey;
+  const res = await fetch(`${url}/agents/plan`, { method: "POST", headers, body: JSON.stringify(input) });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({})) as { detail?: unknown };
+    const message = typeof body.detail === "string" ? body.detail : `Planning HTTP ${res.status}`;
+    throw new Error(apiKey ? message.split(apiKey).join("[redacted]") : message);
+  }
+  return await res.json() as AgentPlanResult;
 }
 
 export interface RunDagInput {
@@ -760,6 +809,7 @@ export interface RunDagCallbacks {
   onToolResult?: (nodeId: string, trace: ToolTraceItem) => void;
   onUsage?: (nodeId: string, usage: Partial<TokenUsage>) => void;
   onMetrics?: (nodeId: string, metrics: AgentMetrics) => void;
+  onValidation?: (nodeId: string, attempt: number, outcome: "passed" | "rejected") => void;
   onDone: (result: DagTerminal) => void;
   onError: (message: string, nodeId?: string) => void;
   signal?: AbortSignal;
@@ -852,6 +902,10 @@ export async function runDagStream(input: RunDagInput, cb: RunDagCallbacks): Pro
         } else if (event.type === "metrics") {
           const data = parseJson<(AgentMetrics & { nodeId?: string }) | null>(safeData, null);
           if (data?.nodeId) cb.onMetrics?.(data.nodeId, data);
+        } else if (event.type === "validation") {
+          const data = parseJson<{ nodeId?: string; attempt?: number; outcome?: "passed" | "rejected" }>(safeData,{});
+          if (data.nodeId && typeof data.attempt === "number" && (data.outcome === "passed" || data.outcome === "rejected"))
+            cb.onValidation?.(data.nodeId,data.attempt,data.outcome);
         } else if (event.type === "done") {
           terminal = true;
           cb.onDone(parseJson<DagTerminal>(safeData, {}));

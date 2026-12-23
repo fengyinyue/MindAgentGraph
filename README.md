@@ -267,3 +267,5 @@ Near-term goals:
 ### Smart Dispatch (V0.3 / V0.4 Preview)
 
 The toolbar's smart-dispatch panel discovers supported local executors, lets you approve and prioritize engines per run, generates an editable five-node repair workflow, and escalates after a verified test/review rejection within an attempt budget. Existing manual DAG execution is unchanged. See [Agent scheduling design and verification](doc/agent-scheduling-v0.3.md) (Chinese).
+
+V0.4 adds opt-in read-only multi-module planning, targeted pytest, dependency review gates, and evidence-based routing from local validated-run statistics. See [V0.4 design and tests](doc/agent-scheduling-v0.4.md) (Chinese).
