@@ -1,13 +1,13 @@
 from typing import Any, Literal, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, SecretStr
 
 NodeType = Literal[
-    "prompt", "planning", "subgraph", "memory", "filescope",
+    "prompt", "planning", "subgraph", "subgraph_input", "subgraph_output", "memory", "filescope",
     "analysis", "code", "api", "asset", "agent", "test", "task", "tool", "semantic",
 ]
 ContextMode = Literal["inherit", "explicit", "isolated"]
 ProviderName = Literal["anthropic", "deepseek", "openai", "local-claude", "local-codex"]
-CodeExecutionEngine = Literal["native-tools", "claude-code"]
+CodeExecutionEngine = Literal["native-tools", "claude-code", "codex-code"]
 
 
 class Position(BaseModel):
@@ -28,6 +28,8 @@ class ToolPolicy(BaseModel):
 class RunRecord(BaseModel):
     id: str
     startedAt: str
+    attempt: Optional[int] = None
+    dagRunId: Optional[str] = None
     finishedAt: Optional[str] = None
     status: Literal["running", "done", "error", "cancelled"]
     provider: Optional[str] = None
@@ -106,11 +108,15 @@ class RunDagRequest(BaseModel):
     projectPath: Optional[str] = None
     provider: Optional[ProviderName] = None
     model: Optional[str] = None
+    projectDir: Optional[str] = None
+    providerKeys: dict[ProviderName, SecretStr] = Field(default_factory=dict, repr=False)
+    maxConcurrency: int = Field(default=2, ge=1, le=4)
     allowCode: bool = False
     rootNodeId: Optional[str] = None
 
 
 class RunNodeRequest(BaseModel):
+    strict: bool = True
     node: RunNodeInput
     userPrompt: Optional[str] = None
     parentOutputs: Optional[dict[str, str]] = None
@@ -144,6 +150,7 @@ class CodeAnalysisRequest(BaseModel):
     userPrompt: Optional[str] = None
     model: Optional[str] = None
     runId: Optional[str] = None
+    executionEngine: CodeExecutionEngine = "native-tools"
 
 
 class CodeCancelRequest(BaseModel):

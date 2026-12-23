@@ -86,8 +86,8 @@ export default function SettingsPanel({ open, onClose }: Props) {
 
         <div className="flex-1 overflow-y-auto p-4 space-y-6">
           <p className="text-xs text-zinc-500 leading-relaxed">
-            Key 仅保存在浏览器 localStorage，不会写入工程文件、不会上传到任何服务器。
-            调用 /plan 时通过请求头一次性发给本地后端。
+            Key 仅保存在浏览器 localStorage，不会写入工程文件。
+            单节点请求通过 Header，DAG 请求通过请求体临时传给本机后端，由后端向相应模型服务鉴权。
             清除 key 后会回退到后端环境变量；都没有则使用离线 demo 数据。
           </p>
           {PROVIDERS.map((p) => (

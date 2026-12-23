@@ -1,6 +1,8 @@
 import { useGraphStore } from "@/store/graphStore";
 import { useRunNode } from "@/hooks/useRunNode";
-import type { CodeExecutionEngine } from "@/api/backend";
+import type { CodeExecutionEngine, Provider } from "@/api/backend";
+import { useProviderStore, DEFAULT_MODELS } from "@/store/providerStore";
+import { codeExecutionEngine, fixedExecutionProvider, isProvider, NODE_PROVIDERS, upstreamNodeIds } from "@/utils/nodeExecution";
 import { useOutputPanelStore } from "@/store/outputPanelStore";
 import { useMonitorStore } from "@/store/monitorStore";
 import { MarkdownPreview } from "@/components/OutputViewer";
@@ -192,6 +194,8 @@ export default function NodeInspector({ view = "props" }: { view?: InspectorView
   const enterSubgraph = useGraphStore((s) => s.enterSubgraph);
   const openOutputPanel = useOutputPanelStore((s) => s.open);
   const skills = useSkillStore((s) => s.skills);
+  const globalProvider = useProviderStore((s) => s.provider);
+  const globalModels = useProviderStore((s) => s.models);
 
   if (!node) {
     return (
@@ -201,7 +205,7 @@ export default function NodeInspector({ view = "props" }: { view?: InspectorView
     );
   }
 
-  const isRunning = runningId === node.id;
+  const isRunning = runningId === node.id || (runningId?.startsWith("dag:") && node.data?.status === "running");
   const output = node.output ?? (node.data?.output as string | undefined) ?? "";
   const codeOutput = (node.data?.codeOutput as string | undefined) ?? "";
   const error = (node.data?.error as string | undefined) ?? "";
@@ -215,13 +219,29 @@ export default function NodeInspector({ view = "props" }: { view?: InspectorView
   const systemPrompt = customSystemPrompt.trim() ? customSystemPrompt : defaultSystemPromptForNodeType(node.type);
   const memoryRef = node.memoryRef ?? "";
   const isCodeNode = node.type === "code";
-  const executionEngine: CodeExecutionEngine = node.data?.executionEngine === "native-tools" ? "native-tools" : "claude-code";
+  const executionEngine = codeExecutionEngine(node);
   const isToolNode = node.type === "tool";
   const isGraphNode = node.type === "planning" || node.type === "subgraph";
   const isCodeAnalysisNode = node.type === "analysis";
   const isPlanningNode = node.type === "planning";
   const isTaskNode = node.type === "task";
   const isTestNode = node.type === "test";
+  const hasExecutionEngine = isCodeNode || isCodeAnalysisNode;
+  const configuredProvider = isProvider(node.data?.provider) ? node.data.provider : undefined;
+  const effectiveProvider = hasExecutionEngine ? fixedExecutionProvider(executionEngine) : configuredProvider ?? globalProvider;
+  const defaultModel = globalModels[effectiveProvider] || DEFAULT_MODELS[effectiveProvider];
+  const modelOverride = typeof node.data?.model === "string" ? node.data.model : "";
+  const showModelConfig = !["tool", "test", "subgraph_input", "subgraph_output", "filescope", "memory"].includes(node.type);
+  const canBeReview = isTaskNode || node.type === "prompt";
+  const reviewTarget = canBeReview && typeof node.data?.reviewTargetNodeId === "string" ? node.data.reviewTargetNodeId : "";
+  const reviewTargetIds = upstreamNodeIds(links, node.id);
+  const reviewCandidates = nodes.filter((n) => n.type === "code" && reviewTargetIds.has(n.id) && !n.metadata?.traceNode);
+  const validReviewTarget = !reviewTarget || reviewCandidates.some((n) => n.id === reviewTarget);
+  const reviewRetryCount = Number(node.data?.maxReviewRetries ?? 1);
+  const reviewRetries = Number.isFinite(reviewRetryCount) ? Math.max(0, Math.min(3, Math.trunc(reviewRetryCount))) : 1;
+  const changeEngine = (engine: CodeExecutionEngine) => useGraphStore.getState().patchNodeData(node.id, {
+    executionEngine: engine, provider: fixedExecutionProvider(engine), model: undefined,
+  });
   const canGenerateNodes = node.type === "subgraph";
   const canGenerateModuleGraph = isCodeAnalysisNode && output.trim().length > 0;
   const confirmation = getConfirmationRequest(node.data?.confirmation);
@@ -427,6 +447,93 @@ export default function NodeInspector({ view = "props" }: { view?: InspectorView
             />
           </div>
 
+          {showModelConfig ? (
+            <div className="col-span-12 min-w-0 border-t border-zinc-800/60 pt-2 space-y-2">
+              <div className="text-[10px] text-zinc-500 uppercase tracking-wide">Node Model / Provider</div>
+              <div className="flex flex-wrap items-end gap-3">
+                {isCodeAnalysisNode ? (
+                  <label className="min-w-52">
+                    <span className="text-[10px] text-zinc-500">Read-only Analysis Engine</span>
+                    <select aria-label="Read-only Analysis Engine" className="mag-input mt-0.5 w-full px-2 py-1 text-xs"
+                      value={executionEngine}
+                      onChange={(e) => changeEngine(e.target.value as CodeExecutionEngine)}
+                      disabled={runningId !== null}>
+                      <option value="native-tools">Native Tools (DeepSeek)</option>
+                      <option value="codex-code">Codex CLI (read-only)</option>
+                    </select>
+                  </label>
+                ) : null}
+                <label className="min-w-44 flex-1">
+                  <span className="text-[10px] text-zinc-500">Provider</span>
+                  <select aria-label="Node Provider" className="mag-input mt-0.5 w-full px-2 py-1 text-xs"
+                    value={hasExecutionEngine ? effectiveProvider : configuredProvider ?? ""}
+                    disabled={runningId !== null || hasExecutionEngine}
+                    onChange={(e) => useGraphStore.getState().patchNodeData(node.id, {
+                      provider: (e.target.value || undefined) as Provider | undefined,
+                      model: undefined,
+                    })}>
+                    {!hasExecutionEngine ? <option value="">Global default ({globalProvider})</option> : null}
+                    {NODE_PROVIDERS.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
+                  </select>
+                </label>
+                <label className="min-w-64 flex-1">
+                  <span className="text-[10px] text-zinc-500">Model override</span>
+                  <input aria-label="Model override" className="mag-input mt-0.5 w-full px-2 py-1 font-mono text-xs"
+                    value={modelOverride} placeholder={defaultModel || "CLI configured default"}
+                    disabled={runningId !== null}
+                    onChange={(e) => useGraphStore.getState().patchNodeData(node.id, { model: e.target.value || undefined })}/>
+                </label>
+              </div>
+              <div className="text-[10px] text-zinc-600">
+                {hasExecutionEngine ? "Provider follows the execution engine. Leave Model blank to inherit its configured default." : "Overrides apply to this node only. Leave blank to inherit global settings."}
+              </div>
+            </div>
+          ) : null}
+
+          {canBeReview ? (
+            <div className="col-span-12 min-w-0 border-t border-zinc-800/60 pt-2 space-y-2">
+              <div className="flex items-center gap-2">
+                <span className="text-[10px] text-zinc-500 uppercase tracking-wide">Review Gate</span>
+                {reviewTarget ? <span className="text-[10px] text-amber-300 border border-amber-800/60 rounded px-1">DAG review enabled</span> : null}
+              </div>
+              <div className="flex flex-wrap items-end gap-3">
+                <label className="min-w-60 flex-1">
+                  <span className="text-[10px] text-zinc-500">Review target (upstream Execution)</span>
+                  <select aria-label="Review target (upstream Execution)" className="mag-input mt-0.5 w-full px-2 py-1 text-xs"
+                    disabled={runningId !== null}
+                    value={reviewTarget}
+                    onChange={(e) => useGraphStore.getState().patchNodeData(node.id, {
+                      reviewTargetNodeId: e.target.value || undefined,
+                      maxReviewRetries: e.target.value ? reviewRetries : undefined,
+                    })}>
+                    <option value="">Disabled — ordinary AI node</option>
+                    {!validReviewTarget ? <option value={reviewTarget}>Invalid / disconnected target ({reviewTarget})</option> : null}
+                    {reviewCandidates.map((target) => <option key={target.id} value={target.id}>{target.title} ({target.id.slice(0, 8)})</option>)}
+                  </select>
+                </label>
+                {reviewTarget ? (
+                  <label className="min-w-32">
+                    <span className="text-[10px] text-zinc-500">Max retries</span>
+                    <select aria-label="Max retries" className="mag-input mt-0.5 w-full px-2 py-1 text-xs" value={reviewRetries}
+                      disabled={runningId !== null}
+                      onChange={(e) => useGraphStore.getState().patchNodeData(node.id, { maxReviewRetries: Number(e.target.value) })}>
+                      {[0, 1, 2, 3].map((count) => <option key={count} value={count}>{count}</option>)}
+                    </select>
+                  </label>
+                ) : null}
+              </div>
+              {!validReviewTarget ? <div className="text-[11px] text-red-400">Connect the target Execution node upstream or select another target.</div> : null}
+              {reviewTarget ? (
+                <div className="text-[10px] text-zinc-500">
+                  Run this gate through DAG. The reviewer must return strict JSON <code>{'{"passed":true,"feedback":"..."}'}</code>.
+                  Rejection reruns the selected agent up to the configured limit before downstream execution continues.
+                </div>
+              ) : (
+                <div className="text-[10px] text-zinc-600">Connect an upstream Execution node to enable automatic review and bounded rework.</div>
+              )}
+            </div>
+          ) : null}
+
           <div className="min-w-0 border-t border-zinc-800/60 pt-2">
             <div className="mb-2 flex items-center gap-2">
               <span className="text-[10px] text-zinc-500 uppercase tracking-wide">Ports</span>
@@ -460,10 +567,10 @@ export default function NodeInspector({ view = "props" }: { view?: InspectorView
                 <button
                   className="mag-button mag-button-primary"
                   onClick={() => run(node.id)}
-                  disabled={runningId !== null || (isCodeAnalysisNode && !projectDir)}
-                  title={isCodeAnalysisNode && !projectDir ? "请先在工具栏选择 Project Dir" : undefined}
+                  disabled={runningId !== null || Boolean(reviewTarget) || (isCodeAnalysisNode && !projectDir)}
+                  title={reviewTarget ? "Run review via DAG" : isCodeAnalysisNode && !projectDir ? "请先在工具栏选择 Project Dir" : undefined}
                 >
-                  {isCodeAnalysisNode ? "◇ Analyze Code" : "▶ Explain"}
+                  {reviewTarget ? "Review via DAG" : isCodeAnalysisNode ? "◇ Analyze Code" : "▶ Explain"}
                 </button>
                 {isPlanningNode ? (
                   <button
@@ -528,7 +635,7 @@ export default function NodeInspector({ view = "props" }: { view?: InspectorView
                       className="mag-button mag-button-primary"
                       onClick={() => runCode(node.id)}
                       disabled={runningId !== null || !projectDir}
-                      title={!projectDir ? "请先在工具栏点 📁 选择工程目录" : executionEngine === "claude-code" ? "Claude Code Execution Runner" : "MAG Native Execution Runner"}
+                      title={!projectDir ? "请先在工具栏点 📁 选择工程目录" : executionEngine === "claude-code" ? "Claude Code Execution Runner" : executionEngine === "codex-code" ? "Codex CLI Execution Runner" : "MAG Native Execution Runner"}
                     >
                       ⚡ Execution
                     </button>
@@ -610,7 +717,7 @@ export default function NodeInspector({ view = "props" }: { view?: InspectorView
             </div>
           ) : null}
 
-          {isTaskNode ? (
+          {isTaskNode && !reviewTarget ? (
             <div className="col-span-12 min-w-0 border-t border-zinc-800/60 pt-2 text-[10px] text-zinc-600">
               Task is a normal AI node. Use Explain to summarize, inspect, or produce a manual checkpoint.
             </div>
@@ -640,19 +747,23 @@ export default function NodeInspector({ view = "props" }: { view?: InspectorView
                 <label className="min-w-56">
                   <span className="text-[10px] text-zinc-500 uppercase tracking-wide">Execution Engine</span>
                   <select
+                    aria-label="Execution Engine"
                     className="mag-input mt-0.5 w-full px-2 py-1 text-xs"
                     value={executionEngine}
-                    onChange={(e) => useGraphStore.getState().patchNodeData(node.id, { executionEngine: e.target.value as CodeExecutionEngine })}
+                    onChange={(e) => changeEngine(e.target.value as CodeExecutionEngine)}
                     disabled={runningId !== null}
                   >
                     <option value="native-tools">Native Tools</option>
                     <option value="claude-code">Claude Code</option>
+                    <option value="codex-code">Codex CLI</option>
                   </select>
                 </label>
                 <span className="pb-1 text-[10px] text-zinc-600">
                   {executionEngine === "claude-code"
-                    ? "Calls local Claude Code CLI directly; file scope is checked after the run."
-                    : "Uses MAG controlled tools with enforced file scope."}
+                    ? "Calls local Claude Code CLI; file scope is checked after the run."
+                    : executionEngine === "codex-code"
+                      ? "Calls local Codex CLI (workspace-write). File scope is checked after execution; use an isolated working copy."
+                      : "Uses MAG controlled DeepSeek tools with enforced file scope."}
                 </span>
               </div>
               <div className="flex items-center gap-2">
@@ -1066,7 +1177,7 @@ export default function NodeInspector({ view = "props" }: { view?: InspectorView
               {node.runHistory.slice(-5).map((run) => (
                 <div key={run.id} className="rounded bg-canvas px-2 py-1 text-[11px] text-zinc-400">
                   <span className="text-zinc-300">{run.status}</span>
-                  <span className="ml-2">{run.provider ?? "provider"}</span>
+                  <span className="ml-2">{run.provider ?? "provider"}{run.model ? ` / ${run.model}` : ""}{run.attempt ? ` · attempt ${run.attempt}` : ""}</span>
                   <span className="ml-2">{new Date(run.startedAt).toLocaleTimeString()}</span>
                   {run.diff ? <span className="ml-2 text-emerald-400">diff</span> : null}
                 </div>

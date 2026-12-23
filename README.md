@@ -99,6 +99,8 @@ This makes workflows behave more like a real data pipeline, rather than "stuffin
 
 ## Execution Model
 
+**V0.2 preview:** [Agent execution and review-gate workflows](doc/agent-execution-v0.2.md). Codex Code is a real execution engine; DAG runs dispatch actual code/test operators and bounded review rework.
+
 Execution nodes can select an execution engine in the UI.
 
 ### Native Tools

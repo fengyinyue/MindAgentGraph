@@ -61,8 +61,8 @@ export default function BottomMonitor({ activeTab }: { activeTab: MonitorTab }) 
           {dagProgress.map((item) => (
             <div key={`${item.runId}:${item.nodeId}`} className="grid grid-cols-[90px_1fr_2fr] gap-2 border-b border-zinc-900/70 px-3 py-1 hover:bg-white/[0.025]">
               <span className={statusClass(item.status)}>{item.status}</span>
-              <span className="text-zinc-300 truncate">{item.nodeTitle ?? item.nodeId}</span>
-              <span className="text-zinc-500 truncate">{item.message ?? ""}</span>
+              <span className="text-zinc-300 truncate">{item.nodeTitle ?? item.nodeId}{item.attempt ? ` · #${item.attempt}` : ""}</span>
+              <span className="text-zinc-500 truncate">{item.provider ? `[${item.provider}${item.model ? ` / ${item.model}` : ""}] ` : ""}{item.message ?? ""}</span>
             </div>
           ))}
         </MonitorList>
@@ -95,6 +95,6 @@ function statusClass(status: string): string {
   if (status === "done") return "text-emerald-400";
   if (status === "error") return "text-red-400";
   if (status === "running") return "text-accent animate-pulse";
-  if (status === "skipped") return "text-amber-400";
+  if (status === "skipped" || status === "needs_confirmation") return "text-amber-400";
   return "text-zinc-500";
 }

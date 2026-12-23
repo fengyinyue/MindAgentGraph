@@ -1,4 +1,4 @@
-import type { ContextMode, DataPort, Graph, ToolTraceItem } from "@shared/types";
+import type { ContextMode, DataPort, Graph, ToolTraceItem, NodeProvider, CodeExecutionEngine as SharedCodeExecutionEngine } from "@shared/types";
 import type { DagProgress, TokenUsage } from "@/store/monitorStore";
 
 const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -28,8 +28,8 @@ export async function checkHealth(): Promise<boolean> {
   }
 }
 
-export type Provider = "anthropic" | "deepseek" | "openai" | "local-claude" | "local-codex";
-export type CodeExecutionEngine = "native-tools" | "claude-code";
+export type Provider = NodeProvider;
+export type CodeExecutionEngine = SharedCodeExecutionEngine;
 
 export async function planGraph(
   goal: string,
@@ -145,7 +145,7 @@ export async function runNodeStream(
         }
       }
     }
-    cb.onDone();
+    if (!cb.signal?.aborted) cb.onError("Node stream ended before a terminal result.");
   } catch (e) {
     if ((e as Error).name === "AbortError") return;
     cb.onError(e instanceof Error ? e.message : String(e));
@@ -300,7 +300,7 @@ async function consumeCodeSse(
         }
       }
     }
-    cb.onDone();
+    if (!cb.signal?.aborted) cb.onError("Execution stream ended before a terminal result.");
   } catch (e) {
     if ((e as Error).name === "AbortError") return;
     cb.onError(e instanceof Error ? e.message : String(e));
@@ -691,18 +691,37 @@ export async function cancelCodeRun(runId: string): Promise<boolean> {
 export interface RunDagInput {
   graph: Graph;
   projectPath?: string | null;
+  projectDir?: string | null;
   provider?: Provider;
   model?: string;
+  /** Request-only credentials. Never part of graph data or node history. */
+  providerKeys?: Partial<Record<Provider, string>>;
   apiKey?: string;
   allowCode?: boolean;
   rootNodeId?: string;
 }
 
+export interface DagNodeProgress extends Omit<DagProgress, "runId"> {
+  runId?: string;
+  output?: string;
+}
+
+export interface DagTerminal {
+  results?: Record<string, string>;
+  pausedAt?: string;
+  failedAt?: string;
+}
+
 export interface RunDagCallbacks {
   onText: (nodeId: string, chunk: string) => void;
-  onProgress: (progress: DagProgress & { output?: string }) => void;
+  onProgress: (progress: DagNodeProgress) => void;
   onLog: (entry: { level?: "info" | "warn" | "error"; source?: string; status?: string; message?: string; nodeId?: string; nodeTitle?: string }) => void;
-  onDone: (results: Record<string, string>) => void;
+  onFiles?: (nodeId: string, files: string[]) => void;
+  onDiff?: (nodeId: string, diff: CodeDiffInfo) => void;
+  onToolStart?: (nodeId: string, trace: ToolTraceItem) => void;
+  onToolResult?: (nodeId: string, trace: ToolTraceItem) => void;
+  onUsage?: (nodeId: string, usage: Partial<TokenUsage>) => void;
+  onDone: (result: DagTerminal) => void;
   onError: (message: string, nodeId?: string) => void;
   signal?: AbortSignal;
 }
@@ -711,59 +730,108 @@ export async function runDagStream(input: RunDagInput, cb: RunDagCallbacks): Pro
   const url = await getBackendUrl();
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (input.apiKey) headers["X-Provider-Key"] = input.apiKey;
-  const res = await fetch(`${url}/run/dag`, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({
-      graph: input.graph,
-      projectPath: input.projectPath,
-      provider: input.provider,
-      model: input.model,
-      allowCode: input.allowCode ?? false,
-      rootNodeId: input.rootNodeId ?? null,
-    }),
-    signal: cb.signal,
-  });
-  if (!res.ok || !res.body) {
-    cb.onError(`/run/dag failed: ${res.status}`);
-    return;
-  }
-
-  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
-  let buffer = "";
+  // Do not forward a raw provider error containing a configured credential to logs/history.
+  const keys = [input.apiKey, ...Object.values(input.providerKeys ?? {})]
+    .filter((key): key is string => typeof key === "string" && key.length > 0);
+  const redact = (text: string) => keys.reduce((value, key) => value.split(key).join("[redacted]"), text);
+  let terminal = false;
+  let reader: ReadableStreamDefaultReader<string> | undefined;
   try {
-    for (;;) {
+    const res = await fetch(`${url}/run/dag`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        graph: input.graph,
+        projectPath: input.projectPath,
+        projectDir: input.projectDir,
+        provider: input.provider,
+        model: input.model,
+        providerKeys: input.providerKeys ?? {},
+        allowCode: input.allowCode ?? false,
+        rootNodeId: input.rootNodeId ?? null,
+      }),
+      signal: cb.signal,
+    });
+    if (!res.ok || !res.body) {
+      cb.onError(`/run/dag failed: ${res.status}`);
+      return;
+    }
+    reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = "";
+    while (!terminal) {
       const { value, done } = await reader.read();
       if (done) break;
       buffer += value;
-      let idx;
+      // Accept SSE streams emitted using either LF or CRLF framing.
+      buffer = buffer.replace(/\r\n/g, "\n");
+      let idx: number;
       while ((idx = buffer.indexOf("\n\n")) !== -1) {
         const raw = buffer.slice(0, idx);
         buffer = buffer.slice(idx + 2);
         const event = parseSseEvent(raw);
         if (!event) continue;
+        // Decode and scrub values rather than editing JSON syntax. Keep event shape intact.
+        let safeData: string;
+        try {
+          safeData = JSON.stringify(JSON.parse(event.data), (_key, value: unknown) =>
+            typeof value === "string" ? redact(value) : value,
+          );
+        } catch {
+          safeData = redact(event.data);
+        }
         if (event.type === "text") {
-          const data = parseJson<{ nodeId?: string; chunk?: string }>(event.data, {});
+          const data = parseJson<{ nodeId?: string; chunk?: string }>(safeData, {});
           if (data.nodeId && typeof data.chunk === "string") cb.onText(data.nodeId, data.chunk);
         } else if (event.type === "progress") {
-          cb.onProgress(parseJson(event.data, {}) as DagProgress & { output?: string });
+          const data = parseJson<DagNodeProgress | null>(safeData, null);
+          if (data?.nodeId && data.status) cb.onProgress(data);
         } else if (event.type === "log") {
-          cb.onLog(parseJson(event.data, { message: event.data }));
+          cb.onLog(parseJson(safeData, { message: safeData }));
+        } else if (["files", "diff", "tool_start", "tool_result", "usage"].includes(event.type)) {
+          const data = parseJson<Record<string, unknown>>(safeData, {});
+          const nodeId = typeof data.nodeId === "string" ? data.nodeId : undefined;
+          if (!nodeId) continue;
+          const { nodeId: _nodeId, ...flat } = data;
+          const payload = data.payload && typeof data.payload === "object"
+            ? data.payload as Record<string, unknown> : flat;
+          if (event.type === "files") {
+            const files = Array.isArray(payload.files) ? payload.files : Array.isArray(payload) ? payload : [];
+            cb.onFiles?.(nodeId, files.filter((file): file is string => typeof file === "string"));
+          } else if (event.type === "diff") {
+            cb.onDiff?.(nodeId, payload as unknown as CodeDiffInfo);
+          } else if (event.type === "tool_start" || event.type === "tool_result") {
+            const trace = payload as unknown as ToolTraceItem;
+            if (typeof trace.id !== "string" || typeof trace.tool !== "string") continue;
+            trace.startedAt ||= new Date().toISOString();
+            if (event.type === "tool_result") trace.finishedAt ||= new Date().toISOString();
+            if (event.type === "tool_start") cb.onToolStart?.(nodeId, trace);
+            else cb.onToolResult?.(nodeId, trace);
+          } else {
+            cb.onUsage?.(nodeId, payload as Partial<TokenUsage>);
+          }
         } else if (event.type === "done") {
-          const data = parseJson<{ results?: Record<string, string> }>(event.data, {});
-          cb.onDone(data.results ?? {});
+          terminal = true;
+          cb.onDone(parseJson<DagTerminal>(safeData, {}));
           return;
         } else if (event.type === "error") {
-          const data = parseJson<{ message?: string; nodeId?: string }>(event.data, { message: event.data });
-          cb.onError(data.message ?? event.data, data.nodeId);
+          terminal = true;
+          const data = parseJson<{ message?: string; nodeId?: string }>(safeData, { message: safeData });
+          cb.onError(data.message ?? safeData, data.nodeId);
           return;
         }
       }
     }
-    cb.onDone({});
+    if (!terminal && !cb.signal?.aborted) cb.onError("DAG stream ended before a terminal result.");
   } catch (e) {
-    if ((e as Error).name === "AbortError") return;
-    cb.onError(e instanceof Error ? e.message : String(e));
+    if ((e as Error).name === "AbortError" || cb.signal?.aborted) return;
+    cb.onError(redact(e instanceof Error ? e.message : String(e)));
+  } finally {
+    // An explicit terminal event may arrive before the HTTP response itself closes.
+    // Release reader resources without cancelling successful completed execution.
+    if (reader) {
+      if (terminal || cb.signal?.aborted) void reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
   }
 }
 

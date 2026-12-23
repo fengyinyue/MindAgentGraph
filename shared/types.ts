@@ -44,6 +44,17 @@ export function allowedNodeTypes(containerType: NodeType | null | undefined): No
 }
 
 export type ContextMode = "inherit" | "explicit" | "isolated";
+export type NodeProvider = "anthropic" | "deepseek" | "openai" | "local-claude" | "local-codex";
+export type CodeExecutionEngine = "native-tools" | "claude-code" | "codex-code";
+
+/** Persist only non-secret configuration in .mag files. API keys never belong here. */
+export interface NodeExecutionData extends Record<string, unknown> {
+  executionEngine?: CodeExecutionEngine;
+  provider?: NodeProvider;
+  model?: string;
+  reviewTargetNodeId?: string;
+  maxReviewRetries?: number;
+}
 
 export type DataPortType =
   | "spline"
@@ -99,6 +110,9 @@ export interface RunRecord {
   model?: string;
   inputTokens?: number;
   outputTokens?: number;
+  /** 1-based attempt in a DAG run; a review retry is a separate record. */
+  attempt?: number;
+  dagRunId?: string;
   error?: string;
   changedFiles?: string[];
   diff?: string;

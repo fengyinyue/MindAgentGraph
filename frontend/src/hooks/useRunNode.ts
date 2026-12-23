@@ -1,7 +1,8 @@
 import { useCallback } from "react";
 import { create } from "zustand";
 import { cancelCodeRun, expandModules, expandPlan, replayToolSequence, runDagStream, runNodeCode, runNodeStream } from "@/api/backend";
-import type { CodeDiffInfo, CodeExecutionEngine, ExpandPlanResult, Provider, ToolStep } from "@/api/backend";
+import type { CodeDiffInfo, ExpandPlanResult, ToolStep } from "@/api/backend";
+import { codeExecutionEngine, resolveNodeModel, upstreamNodeIds } from "@/utils/nodeExecution";
 import { collectToolSteps } from "@/utils/toolSteps";
 import { useSkillStore } from "@/store/skillStore";
 import { useGraphStore } from "@/store/graphStore";
@@ -47,10 +48,6 @@ const TEST_COMMANDS = [
   "ruff format --check",
   "tsc --noEmit",
 ];
-
-function codeExecutionEngine(value: unknown): CodeExecutionEngine {
-  return value === "native-tools" ? "native-tools" : "claude-code";
-}
 
 function collectUpstreamOutputs(nodes: NodeBase[], links: Edge[], nodeId: string): Record<string, string> | undefined {
   return resolvedInputsToParentOutputs(collectResolvedInputs(nodes, links, nodeId));
@@ -233,7 +230,7 @@ function upsertToolTrace(nodeId: string, runId: string, trace: ToolTraceItem): v
     return {
       ...record,
       toolTrace: found
-        ? existing.map((item) => (item.id === trace.id ? { ...item, ...trace } : item))
+        ? existing.map((item) => (item.id === trace.id ? { ...item, ...trace, startedAt: item.startedAt } : item))
         : [...existing, trace],
     };
   });
@@ -250,6 +247,14 @@ export function useRunNode() {
       const node = state.nodes.find((n) => n.id === nodeId);
       if (!node) return false;
       if (useRunState.getState().runningId) return false;
+
+      if ((node.type === "task" || node.type === "prompt") && node.data?.reviewTargetNodeId) {
+        useMonitorStore.getState().addLog({
+          level: "warn", source: "review", status: "SKIPPED", nodeId, nodeTitle: node.title,
+          message: "Review 节点由 DAG 执行（含审核返工）；请运行整图或目标 Execution 子树。",
+        });
+        return false;
+      }
 
       if (node.type === "analysis") {
         const projectDir = state.projectDir;
@@ -270,8 +275,8 @@ export function useRunNode() {
         const parentOutputs = node.contextMode === "inherit"
           ? collectUpstreamOutputs(state.nodes, state.links, node.id)
           : undefined;
-        const provider = useProviderStore.getState().provider;
-        const model = useProviderStore.getState().getModel(provider);
+        const { provider, model } = resolveNodeModel(node, true);
+        const engine = codeExecutionEngine(node);
         const runRecordId = crypto.randomUUID();
         appendRunRecord(node, {
           id: runRecordId,
@@ -312,6 +317,7 @@ export function useRunNode() {
             apiKey: useKeyStore.getState().getKey(provider),
             runId,
             readOnly: true,
+            executionEngine: engine,
           },
           {
             onText: (chunk) => {
@@ -390,8 +396,7 @@ export function useRunNode() {
         return ok && !ctrl.signal.aborted;
       }
 
-      const provider = useProviderStore.getState().provider;
-      const model = useProviderStore.getState().getModel(provider);
+      const { provider, model } = resolveNodeModel(node);
       const apiKey = useKeyStore.getState().keys[provider];
       if (!apiKey && !provider.startsWith("local-")) {
         useMonitorStore.getState().addLog({
@@ -564,10 +569,8 @@ export function useRunNode() {
       const parentOutputs = node.contextMode === "inherit"
         ? collectUpstreamOutputs(state.nodes, state.links, node.id)
         : undefined;
-      const engine = codeExecutionEngine(node.data?.executionEngine);
-      const selectedProvider = useProviderStore.getState().provider;
-      const provider: Provider = engine === "claude-code" ? "local-claude" : selectedProvider;
-      const model = useProviderStore.getState().getModel(provider);
+      const engine = codeExecutionEngine(node);
+      const { provider, model } = resolveNodeModel(node, true);
       if (engine === "native-tools" && !provider.startsWith("local-") && !useKeyStore.getState().keys[provider]) {
         useMonitorStore.getState().addLog({
           level: "warn",
@@ -584,6 +587,7 @@ export function useRunNode() {
         codeError: undefined,
         generatedFiles: undefined,
         codeDiff: undefined,
+        status: "running",
       });
       const runRecordId = crypto.randomUUID();
       appendRunRecord(node, {
@@ -670,6 +674,14 @@ export function useRunNode() {
                 : `No diff captured${diff.warnings.length ? `: ${diff.warnings.join("; ")}` : ""}`,
             });
           },
+          onUsage: (usage) => {
+            useMonitorStore.getState().addTokenUsage({ ...usage, provider, model: usage.model ?? model, nodeId });
+            finishRunRecord(nodeId, runRecordId, { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens });
+          },
+          onLog: (entry) => useMonitorStore.getState().addLog({
+            level: entry.level ?? "info", source: "code", status: entry.status,
+            nodeId, nodeTitle: node.title, message: entry.message ?? "",
+          }),
           onToolStart: (trace) => {
             upsertToolTrace(nodeId, runRecordId, trace);
             useMonitorStore.getState().addLog({
@@ -706,7 +718,8 @@ export function useRunNode() {
             const rec = useGraphStore.getState().nodes
               .find((n) => n.id === nodeId)?.runHistory
               ?.find((r) => r.id === runRecordId);
-            materializeTraceNodes(nodeId, rec);
+            if (engine !== "codex-code") materializeTraceNodes(nodeId, rec);
+            useGraphStore.getState().patchNodeData(nodeId, { status: "done" });
             useMonitorStore.getState().addLog({ level: "info", source: "code", status: "DONE", nodeId, nodeTitle: node.title, message: "Execution run done" });
             setRunning(null);
             if (activeAbort === ctrl) activeAbort = null;
@@ -723,7 +736,7 @@ export function useRunNode() {
               diffTruncated: codeDiff?.truncated,
               diffWarnings: codeDiff?.warnings,
             });
-            useGraphStore.getState().patchNodeData(nodeId, { codeError: message });
+            useGraphStore.getState().patchNodeData(nodeId, { codeError: message, status: "error" });
             useMonitorStore.getState().addLog({ level: "error", source: "code", status: "ERROR", nodeId, nodeTitle: node.title, message });
             setRunning(null);
             if (activeAbort === ctrl) activeAbort = null;
@@ -1088,8 +1101,7 @@ export function useRunNode() {
         return false;
       }
 
-      const provider = useProviderStore.getState().provider;
-      const model = useProviderStore.getState().getModel(provider);
+      const { provider, model } = resolveNodeModel(planningNode);
       const apiKey = useKeyStore.getState().keys[provider];
 
       useMonitorStore.getState().addLog({
@@ -1284,8 +1296,7 @@ export function useRunNode() {
         return false;
       }
 
-      const provider = useProviderStore.getState().provider;
-      const model = useProviderStore.getState().getModel(provider);
+      const { provider, model } = resolveNodeModel(codeNode, true);
       const apiKey = useKeyStore.getState().keys[provider];
 
       useMonitorStore.getState().addLog({
@@ -1396,99 +1407,224 @@ export function useRunNode() {
     const state = useGraphStore.getState();
     const provider = useProviderStore.getState().provider;
     const model = useProviderStore.getState().getModel(provider);
-    const apiKey = useKeyStore.getState().keys[provider];
+    const providerKeys = { ...useKeyStore.getState().keys };
+    const apiKey = providerKeys[provider];
     if (!apiKey && !provider.startsWith("local-")) {
-        useMonitorStore.getState().addLog({
-          level: "warn",
-          source: "provider",
-          status: "WARN",
-          message: `${provider} API Key 未在前端配置，将使用后端环境变量或离线 demo。`,
+      useMonitorStore.getState().addLog({
+        level: "warn", source: "provider", status: "WARN",
+        message: `${provider} API Key 未在前端配置；后端将尝试环境变量。`,
       });
     }
     const rootNode = rootNodeId ? state.nodes.find((n) => n.id === rootNodeId) : undefined;
+    // Trace materialization is inspection history, not part of the executable graph.
+    const actualNodes = state.nodes.filter((n) => !n.metadata?.traceNode);
+    const executionIds = new Set(actualNodes.map((n) => n.id));
+    const graphLinks = state.links.filter((l) => executionIds.has(l.source) && executionIds.has(l.target));
+    // Snapshot effective settings. For an opened subgraph, current canvas children
+    // and links are authoritative over legacy .data.children snapshots.
+    const effectiveNode = (node: NodeBase, visited = new Set<string>()): NodeBase => {
+      const execution = node.type === "code" || node.type === "analysis";
+      const configured = resolveNodeModel(node, execution);
+      const data = {
+        ...node.data,
+        provider: configured.provider,
+        model: configured.model,
+        ...(execution ? { executionEngine: codeExecutionEngine(node) } : {}),
+      };
+      if (node.type === "subgraph" && !visited.has(node.id)) {
+        const nextVisited = new Set(visited).add(node.id);
+        const flatChildren = actualNodes.filter((n) => n.parentId === node.id);
+        const stored = node.data?.children as { nodes?: NodeBase[]; links?: Edge[] } | undefined;
+        const children = flatChildren.length
+          ? flatChildren
+          : (Array.isArray(stored?.nodes) ? stored.nodes : []).filter((n) => n?.id && !n.metadata?.traceNode);
+        const ids = new Set(children.map((n) => n.id));
+        const childLinks = flatChildren.length
+          ? graphLinks.filter((l) => ids.has(l.source) && ids.has(l.target))
+          : (Array.isArray(stored?.links) ? stored.links : []).filter((l) => ids.has(l.source) && ids.has(l.target));
+        if (children.length || stored) {
+          Object.assign(data, {
+            children: { ...stored, nodes: children.map((n) => effectiveNode(n, nextVisited)), links: childLinks },
+          });
+        }
+      }
+      return { ...node, data };
+    };
+    const graph = {
+      nodes: actualNodes.map((n) => effectiveNode(n)),
+      links: graphLinks,
+    };
+    const scoped = graph.nodes.filter((n) => n.parentId === rootNode?.parentId);
+    const selected = rootNodeId
+      ? scoped.filter((n) => n.id === rootNodeId || upstreamNodeIds(graph.links, n.id).has(rootNodeId))
+      : scoped;
+    const needsProject = (node: NodeBase, seen = new Set<string>()): boolean => {
+      if (["code", "analysis", "test"].includes(node.type)
+        || (node.type === "tool" && node.data?.tool === "run_command")) return true;
+      if (node.type !== "subgraph" || seen.has(node.id)) return false;
+      const children = (node.data.children as { nodes?: NodeBase[] } | undefined)?.nodes;
+      return Array.isArray(children) && children.some((n) => needsProject(n, new Set(seen).add(node.id)));
+    };
+    const projectRequired = selected.some((n) => needsProject(n));
+    if (projectRequired && !state.projectDir) {
+      useMonitorStore.getState().addLog({
+        level: "error", source: "dag", status: "ERROR",
+        message: "DAG 包含执行/分析/测试节点，请先选择 Project Dir。",
+      });
+      return false;
+    }
+    if (projectRequired && !window.confirm(
+      `执行 DAG 将在以下工程目录运行代码代理和测试，可能实际修改文件。审核失败时可能按节点设置自动返工。\n\n${state.projectDir}\n\n请确认已备份或使用隔离工作副本，继续？`,
+    )) return false;
     const runId = crypto.randomUUID();
     const ctrl = new AbortController();
-
+    const attemptRecords = new Map<string, { id: string; attempt: number }>();
+    const finalStatuses = new Map<string, string>();
+    const getNode = (id: string) => useGraphStore.getState().nodes.find((n) => n.id === id);
+    const updateLatestRecord = (id: string, patch: Partial<NonNullable<NodeBase["runHistory"]>[number]>) => {
+      const record = attemptRecords.get(id);
+      if (record) finishRunRecord(id, record.id, patch);
+    };
+    const setNodeOutput = (id: string, output: string) => {
+      const node = getNode(id);
+      if (!node) return;
+      if (node.type === "code") {
+        useGraphStore.getState().patchNodeData(id, { codeOutput: output });
+      } else {
+        useGraphStore.getState().patchNodeData(id, { output });
+        useGraphStore.getState().updateNode(id, { output });
+      }
+    };
     dagActive = true;
     activeAbort = ctrl;
+    setRunning(`dag:${runId}`);
     useMonitorStore.getState().clearDagProgress();
     useMonitorStore.getState().addLog({
       level: "info", source: "dag", status: "START",
-      message: rootNode
-        ? `Subtree DAG from "${rootNode.title}" started (${provider})`
-        : `DAG run started (${provider})`,
+      message: rootNode ? `Subtree DAG from "${rootNode.title}" started (${provider})` : `DAG run started (${provider})`,
     });
 
+    let terminal = false;
+    let ok = true;
     try {
-      let ok = true;
       await runDagStream(
         {
-          graph: { nodes: state.nodes, links: state.links },
-          projectPath: state.projectPath,
-          provider,
-          model,
-          apiKey,
-          allowCode: true,
-          rootNodeId,
+          graph, projectPath: state.projectPath, projectDir: state.projectDir,
+          provider, model, providerKeys, apiKey, allowCode: true, rootNodeId,
         },
         {
           onText: (nodeId, chunk) => {
-            const node = useGraphStore.getState().nodes.find((n) => n.id === nodeId);
-            const next = `${outputText(node)}${chunk}`;
-            useGraphStore.getState().patchNodeData(nodeId, { output: next, status: "running" });
-            useGraphStore.getState().updateNode(nodeId, { output: next });
+            const node = getNode(nodeId);
+            if (!node) return;
+            setNodeOutput(nodeId, outputText(node) + chunk);
           },
           onProgress: (progress) => {
-            useMonitorStore.getState().updateDagProgress({
-              runId,
-              nodeId: progress.nodeId,
-              nodeTitle: progress.nodeTitle,
-              status: progress.status,
-              message: progress.message,
-            });
-            if (progress.output !== undefined) {
-              const confirmation = parseConfirmationRequest(progress.output);
-              useGraphStore.getState().patchNodeData(progress.nodeId, {
-                output: progress.output,
-                confirmation: confirmation ?? undefined,
-                confirmationAnswers: confirmation ? {} : undefined,
-                status: confirmation ? "needs_confirmation" : progress.status,
+            const id = progress.nodeId;
+            const node = getNode(id);
+            const attempt = progress.attempt ?? attemptRecords.get(id)?.attempt ?? 1;
+            finalStatuses.set(id, progress.status);
+            useMonitorStore.getState().updateDagProgress({ ...progress, runId, attempt });
+            if (!node) return;
+            const existing = attemptRecords.get(id);
+            if (progress.status === "running" && (!existing || attempt !== existing.attempt)) {
+              const recordId = crypto.randomUUID();
+              const configured = resolveNodeModel(node, node.type === "code" || node.type === "analysis");
+              attemptRecords.set(id, { id: recordId, attempt });
+              appendRunRecord(node, {
+                id: recordId, dagRunId: runId, attempt, startedAt: new Date().toISOString(),
+                status: "running", provider: progress.provider ?? configured.provider,
+                model: progress.model ?? configured.model,
               });
-              useGraphStore.getState().updateNode(progress.nodeId, { output: progress.output });
-            } else if (progress.status === "needs_confirmation") {
-              useGraphStore.getState().patchNodeData(progress.nodeId, { status: "needs_confirmation" });
-              ok = false;
+              setNodeOutput(id, "");
+              useGraphStore.getState().patchNodeData(id, {
+                codeError: undefined, error: undefined, confirmation: undefined,
+                confirmationAnswers: undefined, generatedFiles: undefined, codeDiff: undefined,
+              });
+            }
+            if (progress.output !== undefined) setNodeOutput(id, progress.output);
+            const confirmation = progress.output !== undefined && progress.status === "needs_confirmation"
+              ? parseConfirmationRequest(progress.output) : null;
+            useGraphStore.getState().patchNodeData(id, {
+              status: progress.status,
+              dagAttempt: attempt,
+              ...(progress.status === "needs_confirmation"
+                ? { confirmation: confirmation ?? undefined, confirmationAnswers: {} } : {}),
+              ...(progress.status === "error"
+                ? { error: progress.message, ...(node.type === "code" ? { codeError: progress.message } : {}) } : {}),
+            });
+            if (progress.status === "done" || progress.status === "error" || progress.status === "needs_confirmation") {
+              updateLatestRecord(id, {
+                status: progress.status === "error" ? "error" : "done",
+                finishedAt: new Date().toISOString(),
+                error: progress.status === "error" ? progress.message : undefined,
+              });
             }
           },
+          onFiles: (nodeId, files) => {
+            useGraphStore.getState().patchNodeData(nodeId, { generatedFiles: files });
+            updateLatestRecord(nodeId, { changedFiles: files });
+          },
+          onDiff: (nodeId, diff) => {
+            useGraphStore.getState().patchNodeData(nodeId, { codeDiff: diff });
+            updateLatestRecord(nodeId, { diff: diff.diff, diffTruncated: diff.truncated, diffWarnings: diff.warnings });
+          },
+          onToolStart: (nodeId, trace) => {
+            const record = attemptRecords.get(nodeId);
+            if (record) upsertToolTrace(nodeId, record.id, trace);
+          },
+          onToolResult: (nodeId, trace) => {
+            const record = attemptRecords.get(nodeId);
+            if (record) upsertToolTrace(nodeId, record.id, trace);
+          },
+          onUsage: (nodeId, usage) => {
+            useMonitorStore.getState().addTokenUsage({ ...usage, nodeId });
+            updateLatestRecord(nodeId, { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens });
+          },
           onLog: (entry) => useMonitorStore.getState().addLog({
-            level: entry.level ?? "info",
-            source: "dag",
-            status: entry.status,
-            nodeId: entry.nodeId,
-            nodeTitle: entry.nodeTitle,
+            level: entry.level ?? "info", source: "dag",
+            status: entry.status, nodeId: entry.nodeId, nodeTitle: entry.nodeTitle,
             message: entry.message ?? "",
           }),
-          onDone: () => {
+          onDone: (result) => {
+            terminal = true;
+            ok = !result.pausedAt && !result.failedAt && ![...finalStatuses.values()].some(
+              (status) => status === "error" || status === "needs_confirmation" || status === "running",
+            );
             useMonitorStore.getState().addLog({
-              level: ok ? "info" : "warn",
-              source: "dag",
-              status: ok ? "DONE" : "PAUSED",
-              message: ok ? "DAG run done" : "DAG paused for user confirmation",
+              level: ok ? "info" : "warn", source: "dag",
+              status: ok ? "DONE" : result.pausedAt ? "PAUSED" : "FAILED",
+              message: ok ? "DAG run done" : result.pausedAt ? "DAG paused for user confirmation" : "DAG did not complete successfully.",
             });
           },
           onError: (message, nodeId) => {
+            terminal = true;
             ok = false;
+            if (nodeId) {
+              useGraphStore.getState().patchNodeData(nodeId, { status: "error", error: message,
+                ...(getNode(nodeId)?.type === "code" ? { codeError: message } : {}) });
+              updateLatestRecord(nodeId, { error: message, status: "error", finishedAt: new Date().toISOString() });
+              finalStatuses.set(nodeId, "error");
+            }
             useMonitorStore.getState().addLog({ level: "error", source: "dag", status: "ERROR", nodeId, message });
           },
           signal: ctrl.signal,
         },
       );
-      return ok && !ctrl.signal.aborted;
+      return terminal && ok && !ctrl.signal.aborted;
     } finally {
+      // No attempt is allowed to remain "running" following cancellation or a broken stream.
+      for (const [id, status] of finalStatuses) {
+        if (status !== "running") continue;
+        const cancelled = ctrl.signal.aborted;
+        const message = cancelled ? "Run cancelled" : "DAG interrupted before node completed";
+        updateLatestRecord(id, { status: cancelled ? "cancelled" : "error", error: message, finishedAt: new Date().toISOString() });
+        useGraphStore.getState().patchNodeData(id, { status: "error", error: message });
+      }
       dagActive = false;
       if (activeAbort === ctrl) activeAbort = null;
+      setRunning(null);
     }
-  }, []);
+  }, [setRunning]);
 
   const cancel = useCallback(() => {
     const codeRunId = activeCodeRunId;

@@ -1,0 +1,54 @@
+# MindAgentGraph V0.2 预览 — 成熟 Agent 协作执行
+
+## 目标
+
+不重新发明 Codex。MindAgentGraph 负责定义任务、节点间数据流、调度、测试与验收；成熟工具代理承担复杂工程执行。
+
+### 核心变化
+
+- Execution 可以选择 **Codex Code**、Claude Code、Native Tools。Codex 通过本机已经安装、登录的 `codex exec --json` 实际运行，不是把 Codex 的文字回答当作代码执行。支持工具轨迹、变更文件、diff、用量、会话 ID、取消与超时。
+- Analysis 可选择 Codex 只读或 Native Tools 只读。成熟 Code 引擎使用自己的权限机制；MAG 对文件作用域的检查不能替代操作系统级隔离，尤其是 Claude Code。
+- 节点级 Provider 和 Model 优先于全局默认。Code Engine 对应固定 provider（Codex→local-codex，Claude→local-claude，Native→DeepSeek）；全局 API key 不写进 `.mag`。API 调用和 CLI 登录不互相兑换额度。
+- 整图执行通过与单节点相同的执行适配器，不再让 Code 和 Test 退化为文本生成。Test 运行白名单中的确切本地测试命令，并记录真实退出码/stdout/stderr。
+- 独立 Review Gate（Prompt 或 Task 节点）绑定上游 Execution，可通过 Test 连接；审核必须返回 JSON `{"passed":true,"feedback":"实际通过依据"}`。拒绝后重新执行目标节点与其至审核间的非写入节点，重新测试，再独立审核。Codex 会使用原执行 session ID 续跑；审核选 Local Codex 时新建独立只读 Codex turn，其他模型根据修改记录、diff 和测试结果独立判断。失败测试不能被审核文本覆盖。
+- 审核有 0–3 次返工上限；失败后未批准的下游消费者不能继续。不会无限循环；不支持在一个返工区域嵌套其他写入 Execution/Subgraph 或 Review Gate。
+- 无依赖、无共享记忆的纯文本节点最多并行 2 个（后端 API maxConcurrency 1–4）；同一工作目录的 Code/Analysis/Test 在一轮 DAG 串行执行。多 Git worktree/多机器并行写入是后续功能，当前不要假设允许多个代理同时写同一套 UE 资产。
+- 按 Attempt 保存运行历史。DAG 禁止 Provider 失败回退离线 demo。生成的历史 tool 子节点不参与工作流执行。
+
+## 使用
+
+1. 安装项目依赖（根目录运行 `npm run dev` 启动）。测试依赖：在 backend 中运行 `uv sync --extra dev`，frontend 中 `npm ci`。
+2. 本机安装并用自己的账号登录 Codex CLI（`codex --version` 验证可用）；Claude Code 需要另行登录。无需给 MAG 复制账号密码或认证文件。
+3. 打开 `examples/agent-repair.mag`，将测试用的工作目录复制到独立目录（不要拿正式 UE 工程做首次试验）。按示例 README 安装 pytest、设置 Project Dir。
+4. 节点属性中检查 Execution Engine、Provider/Model、File Scope。Codex 默认使用 CLI 当前配置；本机不存在或启动失败会显示真实错误。
+5. 在审核节点选目标 Execution，配置最大返工次数，确认 Test 命令。点击运行 DAG，确认工作目录。看底部监控、运行历史和 Tool Trace；通过审核后下游才继续。
+6. 如需复现自动回归，运行 `cd backend && uv run --extra dev pytest -q`；前端 `cd frontend && npm run lint && npm run build`。
+
+## 安全与边界
+
+- 操作发生在用户选择的工作目录；先复制项目或使用单独 Git worktree。DAG 同目录只允许一个真实执行链；不是 OS 沙箱替代品。Native Tools 有工具层文件范围限制；Codex 以 workspace-write/read-only 与 never-approve 运行，检查实际变更、拒绝观察到的越权写入/意外 Git HEAD 变化；不自动回滚用户工作。Claude Code 默认不再跳过权限，acceptEdits 允许常见编辑，未授权操作会受 CLI 本身的权限策略限制。命令覆盖由本机用户管理，不能当作通用沙箱。
+- 真实测试运行项目中的代码，仅在可信项目运行。Provider API 可能将输入、差异、日志发送至该模型提供商，敏感工程优先本地/批准的服务。
+- 具体 Codex/Claude 模型能力、账号额度、CLI 登录状态，以实际设备为准。测试中的假 CLI 只模拟 JSONL 协议和执行结果，与真正推理能力不同。
+- 目前未实现长任务持久化断点恢复、分布式资源调度、并行写入跨 worktree 自动合并、完整 AIGC DCC 工作器。后续再增加。
+
+## 本轮验证
+
+以本仓库 backend 测试和 frontend 构建检查为准。自动回归通过真实 FastAPI SSE、临时工作区和确定性测试，付费外部模型使用测试替身。云端实际 Codex CLI 启动被只读文件系统阻止，未完成真实模型推理；Windows 本机的真实 CLI 联调需要在具备授权的环境执行。
+
+CLI 参考：[Codex JSONL eval](https://developers.openai.com/blog/eval-skills)、[Codex iterative repair loops](https://developers.openai.com/cookbook/examples/codex/build_iterative_repair_loops_with_codex)、[Claude Code CLI options](https://code.claude.com/docs/en/cli-reference)。
+
+### 2026-12-23 实测记录
+
+| 场景 | 验证结果 |
+|---|---|
+| 后端全量回归 | 57 项通过 |
+| Codex JSONL/子进程适配 | 子进程替身验证真实 argv、工具轨迹、错误退出、取消、会话恢复及文件范围审查 |
+| Python 修复样例 | 独立副本真实 pytest 初始 9 失败 / 1 通过，参考修复后 10 / 10 通过 |
+| PCG 地形路径样例 | 独立副本真实 pytest 初始 5 失败 / 1 通过，参考修复后 6 / 6 通过 |
+| 完整 API 返工流程 | 实际 FastAPI SSE + 实际 Codex adapter 启动确定性替身进程，第一次代码错误、pytest exit 1、独立只读审核拒绝、同执行会话续跑、pytest exit 0、独立审核通过 |
+| 独立文本节点 | 两个无依赖节点并行，汇合节点等待两者；历史 trace 节点不会重跑 |
+| TypeScript 检查及 Vite 生产构建 | 通过 |
+
+说明：测试替身是确定性参考实现，不代表真实 Codex 模型已经通过两个任务。样例故意保留未修的源文件，测试时复制到一次性工作目录。
+
+Chromium 前端烟雾测试也已通过：实际 Vite 页面选 Codex 引擎、节点模型、审核目标和 2 次返工；验证请求分离 providerKeys 与 graph，模拟 SSE 首轮失败/次轮通过后节点状态、attempt 运行记录、工具轨迹与文件变更正确显示；非正常 SSE 断开被标记为错误，页面无异常。此 UI 测试的后端响应为测试桩，不代表真实模型调用。

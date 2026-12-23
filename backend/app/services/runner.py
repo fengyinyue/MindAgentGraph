@@ -97,6 +97,7 @@ async def run_node_stream(
     provider: str | None = None,
     model: str | None = None,
     api_key: str | None = None,
+    strict: bool = False,
 ) -> AsyncIterator[str]:
     chosen = (provider or DEFAULT_PROVIDER).lower()
     if chosen not in _PROVIDERS:
@@ -123,6 +124,8 @@ async def run_node_stream(
         ):
             yield chunk
     except ProviderError as e:
+        if strict:
+            raise
         _log.warning("provider=%s fell back to offline demo: %s", chosen, e)
         async for chunk in _offline_demo_stream(node_title, node_type, node_purpose, context_mode):
             yield chunk

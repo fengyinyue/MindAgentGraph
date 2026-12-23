@@ -28,6 +28,9 @@ export interface DagProgress {
   nodeTitle?: string;
   status: "pending" | "running" | "done" | "error" | "skipped" | "needs_confirmation";
   message?: string;
+  attempt?: number;
+  provider?: string;
+  model?: string;
 }
 
 interface MonitorState {

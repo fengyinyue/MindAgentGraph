@@ -1,15 +1,22 @@
-"""Sequential DAG execution for MVP graph runs."""
+"""Typed operator DAG: bounded concurrency, real execution, and review gates."""
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
+import uuid
 import re
+from datetime import datetime, timezone
 from collections import deque
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Callable
+from dataclasses import dataclass, field
 
 from app.schemas import Edge, Graph, Node
 from app.services.memory import read_memory, write_memory
 from app.services.runner import run_node_stream
+from app.services.operator_runner import ENGINE_PROVIDER, run_code_operator, run_test_operator, split_code_marker
+from app.services.planner import DEFAULT_MODELS, DEFAULT_PROVIDER
 
 
 def sse(event: str, data: object) -> str:
@@ -67,7 +74,7 @@ def _stringify_value(value: Any) -> str:
 
 
 def _node_output_text(node: Node, result_text: str | None = None) -> str:
-    if result_text:
+    if result_text is not None:
         return result_text
     if node.type == "code":
         text = node.data.get("codeOutput") or node.output or node.data.get("output")
@@ -216,481 +223,464 @@ def _subgraph_nodes(root_id: str, nodes_by_id: dict[str, Node], outgoing: dict[s
     return reachable
 
 
-async def run_dag_stream(
-    *,
-    graph: Graph,
-    project_path: str | None,
-    provider: str | None,
-    model: str | None,
-    api_key: str | None,
-    allow_code: bool = False,
-    root_node_id: str | None = None,
-) -> AsyncIterator[str]:
-    nodes_by_id = {node.id: node for node in graph.nodes}
-    incoming_links: dict[str, list[Edge]] = {node.id: [] for node in graph.nodes}
-    outgoing: dict[str, list[str]] = {node.id: [] for node in graph.nodes}
-    for link in graph.links:
-        if link.source in nodes_by_id and link.target in nodes_by_id:
-            incoming_links[link.target].append(link)
-            outgoing[link.source].append(link.target)
+@dataclass
+class Result:
+    output: str = ""
+    files: list[str] = field(default_factory=list)
+    diff: dict[str, Any] = field(default_factory=dict)
+    session_id: str | None = None
+    test_failed: bool = False
+    review: dict[str, Any] | None = None
 
-    if root_node_id is not None:
-        if root_node_id not in nodes_by_id:
-            yield sse("error", {"message": f"root node {root_node_id} not found"})
-            return
-        sub_ids = _subgraph_nodes(root_node_id, nodes_by_id, outgoing)
-        sub_nodes = [nodes_by_id[nid] for nid in sub_ids]
-        sub_links = [l for l in graph.links if l.source in sub_ids and l.target in sub_ids]
-        root_node = nodes_by_id[root_node_id]
-        yield sse("log", {
-            "level": "info",
-            "source": "dag",
-            "status": "START",
-            "message": f"从 {root_node.title} 开始执行子树，共 {len(sub_nodes)} 个节点。",
-        })
-    else:
-        sub_nodes = graph.nodes
-        sub_links = graph.links
-        yield sse("log", {
-            "level": "info",
-            "source": "dag",
-            "status": "START",
-            "message": f"开始执行 DAG，共 {len(sub_nodes)} 个节点。",
-        })
 
-    order = topological_sort(sub_nodes, sub_links)
-    results: dict[str, str] = {}
+class WorkflowError(RuntimeError):
+    def __init__(self, node_id: str | None, message: str):
+        super().__init__(message)
+        self.node_id = node_id
 
-    # Pre-seed with root node's existing output so children can inherit it
-    if root_node_id is not None:
-        root_node = nodes_by_id[root_node_id]
-        root_output = root_node.output or ""
-        if root_output.strip():
-            results[root_node_id] = root_output
 
-    for node_id in order:
-        node = nodes_by_id[node_id]
-        if node.type == "planning":
-            yield sse("log", {
-                "level": "warn",
-                "source": "dag",
-                "status": "SKIPPED",
-                "nodeId": node.id,
-                "nodeTitle": node.title,
-                "message": "跳过 Planning 节点；项目结构已由生成节点图阶段完成。",
-            })
-            yield sse("progress", {
-                "nodeId": node.id,
-                "nodeTitle": node.title,
-                "status": "skipped",
-                "message": "Planning 节点不执行 Explain。",
-            })
-            continue
+class WorkflowPaused(RuntimeError):
+    def __init__(self, node_id: str):
+        self.node_id = node_id
 
-        if node.type == "subgraph":
-            children_data = node.data.get("children") or {}
-            inner_nodes_raw = children_data.get("nodes") or []
-            inner_links_raw = children_data.get("links") or []
 
-            if not inner_nodes_raw:
-                yield sse("log", {
-                    "level": "warn",
-                    "source": "dag",
-                    "status": "SKIPPED",
-                    "nodeId": node.id,
-                    "nodeTitle": node.title,
-                    "message": "子图无内部节点，跳过。",
-                })
-                yield sse("progress", {
-                    "nodeId": node.id,
-                    "nodeTitle": node.title,
-                    "status": "skipped",
-                    "message": "子图无内部节点。",
-                })
-                continue
+def _review_target(node: Node) -> str | None:
+    value = node.data.get("reviewTargetNodeId")
+    return value.strip() if isinstance(value, str) and value.strip() else None
 
-            # Collect outer parent_outputs (same as regular nodes)
-            outer_parent_outputs: dict[str, str] = {}
-            for link in incoming_links[node.id]:
-                parent = nodes_by_id[link.source]
-                result_text = results.get(parent.id)
-                if result_text is None and not _node_output_text(parent).strip() and not _node_purpose_text(parent).strip():
-                    continue
-                value = _extract_output_for_handle(parent, link.sourceHandle, result_text)
-                _put_unique(outer_parent_outputs, _binding_key(parent, node, link), value)
 
-            yield sse("log", {
-                "level": "info",
-                "source": "dag",
-                "status": "RUNNING",
-                "nodeId": node.id,
-                "nodeTitle": node.title,
-                "message": f"展开子图 {node.title}，共 {len(inner_nodes_raw)} 个内部节点。",
-            })
-            yield sse("progress", {
-                "nodeId": node.id,
-                "nodeTitle": node.title,
-                "status": "running",
-                "message": "running",
-            })
+def _review_verdict(output: str) -> dict[str, Any]:
+    """Fail closed: prose, malformed JSON, or a string 'true' is not approval."""
+    text = output.strip()
+    fenced = re.fullmatch(r"```(?:json)?\s*([\s\S]*?)\s*```", text)
+    if fenced:
+        text = fenced.group(1)
+    try:
+        result = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError("审核必须返回 JSON: {passed: boolean, feedback: string}") from exc
+    if not isinstance(result, dict) or type(result.get("passed")) is not bool or not isinstance(result.get("feedback"), str):
+        raise ValueError("审核返回值缺少布尔 passed 或字符串 feedback")
+    if not result["passed"] and not result["feedback"].strip():
+        raise ValueError("审核不通过时必须提供明确反馈")
+    return result
 
-            # Parse inner graph (add default position if missing)
-            try:
-                inner_nodes = [
-                    Node.model_validate(n if "position" in n else {**n, "position": {"x": 0, "y": 0}})
-                    for n in inner_nodes_raw
-                ]
-                inner_links = [Edge.model_validate(l) for l in inner_links_raw]
-            except Exception as exc:
-                yield sse("progress", {
-                    "nodeId": node.id,
-                    "nodeTitle": node.title,
-                    "status": "error",
-                    "message": f"子图解析失败: {exc}",
-                })
-                yield sse("error", {"message": f"子图解析失败: {exc}", "nodeId": node.id})
-                return
 
-            inner_node_ids = {n.id for n in inner_nodes}
-            inner_incoming: dict[str, list[Edge]] = {n.id: [] for n in inner_nodes}
-            inner_outgoing_map: dict[str, list[str]] = {n.id: [] for n in inner_nodes}
-            for lnk in inner_links:
-                if lnk.source in inner_node_ids and lnk.target in inner_node_ids:
-                    inner_incoming[lnk.target].append(lnk)
-                    inner_outgoing_map[lnk.source].append(lnk.target)
+class Workflow:
+    def __init__(self, *, project_path: str | None, project_dir: str | None,
+                 provider: str | None, model: str | None, api_key: str | None,
+                 provider_keys: dict[str, str] | None, allow_code: bool,
+                 max_concurrency: int, emit: Callable[[str, dict[str, Any]], None]):
+        self.project_path = project_path
+        self.project_dir = project_dir
+        self.provider = provider or DEFAULT_PROVIDER
+        self.model = model
+        self.api_key = api_key
+        self.provider_keys = provider_keys or {}
+        self.allow_code = allow_code
+        self.max_concurrency = max(1, min(4, max_concurrency))
+        self.emit = emit
+        self.output: dict[str, str] = {}
+        self.attempts: dict[str, int] = {}
+        self.run_id = uuid.uuid4().hex
 
-            # Prefer explicit boundary nodes; fall back to topology-based detection.
-            sg_input_node = next((n for n in inner_nodes if n.type == "subgraph_input"), None)
-            sg_output_node = next((n for n in inner_nodes if n.type == "subgraph_output"), None)
-            entry_node_ids = (
-                {sg_input_node.id} if sg_input_node
-                else {nid for nid in inner_node_ids if not inner_incoming[nid]}
-            )
-            exit_node_ids = (
-                {sg_output_node.id} if sg_output_node
-                else {nid for nid in inner_node_ids if not inner_outgoing_map[nid]}
-            )
+    def config(self, node: Node) -> tuple[str, str | None, str | None]:
+        engine = None
+        if node.type == "code":
+            engine = str(node.data.get("executionEngine") or "claude-code")
+        elif node.type == "analysis":
+            engine = str(node.data.get("executionEngine") or "native-tools")
+            if engine == "claude-code":
+                raise WorkflowError(node.id, "Analysis is read-only; choose Native Tools or Codex Code.")
+        if engine and engine not in ENGINE_PROVIDER:
+            raise WorkflowError(node.id, f"Unknown execution engine: {engine}")
+        chosen = ENGINE_PROVIDER[engine] if engine else str(node.data.get("provider") or self.provider)
+        if chosen not in DEFAULT_MODELS:
+            raise WorkflowError(node.id, f"Unknown provider: {chosen}")
+        model = node.data.get("model")
+        if not isinstance(model, str) or not model.strip():
+            model = self.model if chosen == self.provider and self.model else DEFAULT_MODELS.get(chosen)
+        return chosen, model, engine
 
-            try:
-                inner_order = topological_sort(inner_nodes, inner_links)
-            except ValueError as exc:
-                yield sse("progress", {"nodeId": node.id, "nodeTitle": node.title, "status": "error", "message": str(exc)})
-                yield sse("error", {"message": str(exc), "nodeId": node.id})
-                return
+    def key(self, provider: str) -> str | None:
+        return self.provider_keys.get(provider) or (self.api_key if provider == self.provider else None)
 
-            inner_nodes_by_id = {n.id: n for n in inner_nodes}
-            inner_results: dict[str, str] = {}
-            subgraph_error = False
+    def redact(self, text: str) -> str:
+        for key in [self.api_key, *self.provider_keys.values()]:
+            if key:
+                text = text.replace(key, "[redacted]")
+        return text
 
-            for inner_id in inner_order:
-                inner_node = inner_nodes_by_id[inner_id]
+    def redact_payload(self, value: Any) -> Any:
+        if isinstance(value, str):
+            return self.redact(value)
+        if isinstance(value, list):
+            return [self.redact_payload(item) for item in value]
+        if isinstance(value, dict):
+            return {k: self.redact_payload(v) for k, v in value.items()}
+        return value
 
-                if inner_node.type == "code" and not allow_code:
-                    yield sse("log", {
-                        "level": "warn",
-                        "source": "dag",
-                        "status": "SKIPPED",
-                        "nodeId": inner_node.id,
-                        "nodeTitle": inner_node.title,
-                        "message": "跳过子图内 Code 节点。",
-                    })
-                    yield sse("progress", {
-                        "nodeId": inner_node.id,
-                        "nodeTitle": inner_node.title,
-                        "status": "skipped",
-                        "message": "MVP 默认跳过 Code 节点。",
-                    })
-                    continue
+    def progress(self, node: Node, status: str, message: str, **extra: Any) -> None:
+        self.emit("progress", {"nodeId": node.id, "nodeTitle": node.title, "status": status,
+                               "message": message, "attempt": self.attempts.get(node.id, 0), **extra})
 
-                inner_parent_outputs: dict[str, str] = {}
-                if inner_id in entry_node_ids:
-                    inner_parent_outputs.update(outer_parent_outputs)
-                for lnk in inner_incoming[inner_id]:
-                    src = inner_nodes_by_id[lnk.source]
-                    result_text = inner_results.get(src.id)
-                    if result_text is None and not _node_output_text(src).strip() and not _node_purpose_text(src).strip():
-                        continue
-                    value = _extract_output_for_handle(src, lnk.sourceHandle, result_text)
-                    _put_unique(inner_parent_outputs, _binding_key(src, inner_node, lnk), value)
+    def log(self, node: Node, status: str, message: str, level: str = "info", **extra: Any) -> None:
+        self.emit("log", {"source": "dag", "level": level, "status": status, "nodeId": node.id,
+                          "nodeTitle": node.title, "message": self.redact(message), **extra})
 
-                # subgraph_input: pass outer inputs through without calling LLM.
-                if inner_node.type == "subgraph_input":
-                    parts = [f"## {k}\n\n{v}" for k, v in outer_parent_outputs.items() if v]
-                    inner_results[inner_id] = "\n\n---\n\n".join(parts) if parts else ""
-                    yield sse("progress", {
-                        "nodeId": inner_id,
-                        "nodeTitle": inner_node.title,
-                        "status": "done",
-                        "message": "done",
-                        "output": inner_results[inner_id],
-                    })
-                    continue
+    def require_project(self, node: Node) -> str:
+        if not self.project_dir or not os.path.isdir(self.project_dir):
+            raise WorkflowError(node.id, "Project Dir is required for execution, analysis and testing.")
+        if not self.allow_code and node.type in {"code", "test", "tool"}:
+            raise WorkflowError(node.id, "Code/tool execution is disabled for this run.")
+        return self.project_dir
 
-                # subgraph_output: collect from incoming nodes without calling LLM.
-                if inner_node.type == "subgraph_output":
-                    parts = [f"## {k}\n\n{v}" for k, v in inner_parent_outputs.items() if v]
-                    inner_results[inner_id] = "\n\n---\n\n".join(parts) if parts else ""
-                    yield sse("progress", {
-                        "nodeId": inner_id,
-                        "nodeTitle": inner_node.title,
-                        "status": "done",
-                        "message": "done",
-                        "output": inner_results[inner_id],
-                    })
-                    continue
+    async def node(self, node: Node, inputs: dict[str, str], *, result: Result | None = None,
+                   feedback: str | None = None, evidence: str | None = None,
+                   outer_nodes: list[Node] | None = None, outer_links: list[Edge] | None = None) -> Result:
+        chosen, model, engine = self.config(node)
+        self.attempts[node.id] = self.attempts.get(node.id, 0) + 1
+        attempt = self.attempts[node.id]
+        node_run_id = f"{self.run_id}:{node.id}:{attempt}"
+        self.progress(node, "running", "running", provider=chosen, model=model, runId=node_run_id)
+        self.log(node, "RUNNING", f"执行 {node.title} ({engine or chosen}/{model or 'default'})")
+        r = Result(session_id=result.session_id if result else None)
+        chunks: list[str] = []
+        def append(chunk: str) -> None:
+            chunks.append(chunk)
+            self.emit("text", {"nodeId": node.id, "chunk": self.redact(chunk), "attempt": attempt})
 
-                yield sse("log", {
-                    "level": "info",
-                    "source": "dag",
-                    "status": "RUNNING",
-                    "nodeId": inner_node.id,
-                    "nodeTitle": inner_node.title,
-                    "message": f"[子图 {node.title}] 执行内部节点: {inner_node.title}",
-                })
-                yield sse("progress", {
-                    "nodeId": inner_node.id,
-                    "nodeTitle": inner_node.title,
-                    "status": "running",
-                    "message": "running",
-                })
-
-                inner_output_parts: list[str] = []
-                try:
-                    async for chunk in run_node_stream(
-                        node_title=inner_node.title,
-                        node_type=inner_node.type,
-                        node_purpose=_node_purpose(inner_node),
-                        user_prompt=None,
-                        context_mode=inner_node.contextMode,
-                        parent_outputs=inner_parent_outputs or None,
-                        memory_text=None,
-                        system_prompt=inner_node.systemPrompt,
-                        provider=provider,
-                        model=model,
-                        api_key=api_key,
-                    ):
-                        inner_output_parts.append(chunk)
-                        yield sse("text", {"nodeId": inner_node.id, "chunk": chunk})
-
-                    inner_output = "".join(inner_output_parts)
-                    inner_results[inner_node.id] = inner_output
-
-                    if _has_confirmation_request(inner_output):
-                        yield sse("progress", {
-                            "nodeId": inner_node.id,
-                            "nodeTitle": inner_node.title,
-                            "status": "needs_confirmation",
-                            "message": "子图内节点需要用户确认，DAG 已暂停。",
-                            "output": inner_output,
-                        })
-                        yield sse("done", {"results": results, "pausedAt": inner_node.id})
-                        return
-
-                    yield sse("progress", {
-                        "nodeId": inner_node.id,
-                        "nodeTitle": inner_node.title,
-                        "status": "done",
-                        "message": "done",
-                        "output": inner_output,
-                    })
-                    yield sse("log", {
-                        "level": "info",
-                        "source": "dag",
-                        "status": "DONE",
-                        "nodeId": inner_node.id,
-                        "nodeTitle": inner_node.title,
-                        "message": f"子图节点完成，输出 {len(inner_output)} 字符。",
-                    })
-                except Exception as exc:  # noqa: BLE001
-                    yield sse("progress", {
-                        "nodeId": inner_node.id,
-                        "nodeTitle": inner_node.title,
-                        "status": "error",
-                        "message": str(exc),
-                    })
-                    yield sse("log", {
-                        "level": "error",
-                        "source": "dag",
-                        "status": "ERROR",
-                        "nodeId": inner_node.id,
-                        "nodeTitle": inner_node.title,
-                        "message": str(exc),
-                    })
-                    yield sse("error", {"message": str(exc), "nodeId": inner_node.id})
-                    subgraph_error = True
-                    break
-
-            if subgraph_error:
-                return
-
-            # Merge exit node results as the subgraph's output.
-            exit_parts: list[str] = []
-            for nid in inner_order:
-                if nid in exit_node_ids and inner_results.get(nid):
-                    inner_n = inner_nodes_by_id[nid]
-                    exit_parts.append(f"## {inner_n.title}\n\n{inner_results[nid]}")
-
-            subgraph_result = "\n\n---\n\n".join(exit_parts) if exit_parts else ""
-            results[node.id] = subgraph_result
-
-            yield sse("progress", {
-                "nodeId": node.id,
-                "nodeTitle": node.title,
-                "status": "done",
-                "message": "done",
-                "output": subgraph_result,
-            })
-            yield sse("log", {
-                "level": "info",
-                "source": "dag",
-                "status": "DONE",
-                "nodeId": node.id,
-                "nodeTitle": node.title,
-                "message": f"子图执行完成，{len(exit_parts)} 个出口节点。",
-            })
-            continue
-
-        if node.type == "analysis":
-            yield sse("log", {
-                "level": "warn",
-                "source": "dag",
-                "status": "SKIPPED",
-                "nodeId": node.id,
-                "nodeTitle": node.title,
-                "message": "跳过 Analysis 节点；请先单独选择工程目录并执行只读分析。",
-            })
-            yield sse("progress", {
-                "nodeId": node.id,
-                "nodeTitle": node.title,
-                "status": "skipped",
-                "message": "Analysis 需要 projectDir，MVP 中请单独执行。",
-            })
-            continue
-
-        if node.type == "code" and not allow_code:
-            yield sse("log", {
-                "level": "warn",
-                "source": "dag",
-                "status": "SKIPPED",
-                "nodeId": node.id,
-                "nodeTitle": node.title,
-                "message": "跳过 Code 节点批量执行。",
-            })
-            yield sse("progress", {
-                "nodeId": node.id,
-                "nodeTitle": node.title,
-                "status": "skipped",
-                "message": "MVP 默认跳过 Code 节点批量执行。",
-            })
-            continue
-
-        yield sse("log", {
-            "level": "info",
-            "source": "dag",
-            "status": "RUNNING",
-            "nodeId": node.id,
-            "nodeTitle": node.title,
-            "message": f"开始执行节点 {node.title}",
-        })
-        yield sse("progress", {
-            "nodeId": node.id,
-            "nodeTitle": node.title,
-            "status": "running",
-            "message": "running",
-        })
-
-        parent_outputs: dict[str, str] = {}
-        for link in incoming_links[node.id]:
-            parent = nodes_by_id[link.source]
-            result_text = results.get(parent.id)
-            if result_text is None and not _node_output_text(parent).strip() and not _node_purpose_text(parent).strip():
-                continue
-            value = _extract_output_for_handle(parent, link.sourceHandle, result_text)
-            _put_unique(parent_outputs, _binding_key(parent, node, link), value)
-
-        memory_text = None
-        if node.contextMode == "inherit":
-            memory_text = read_memory(project_path, node.memoryRef)
-
-        output_parts: list[str] = []
         try:
-            async for chunk in run_node_stream(
-                node_title=node.title,
-                node_type=node.type,
-                node_purpose=_node_purpose(node),
-                user_prompt=None,
-                context_mode=node.contextMode,
-                parent_outputs=parent_outputs or None,
-                memory_text=memory_text,
-                system_prompt=node.systemPrompt,
-                provider=provider,
-                model=model,
-                api_key=api_key,
-            ):
-                output_parts.append(chunk)
-                yield sse("text", {"nodeId": node.id, "chunk": chunk})
+            if node.type in {"code", "analysis"}:
+                project = self.require_project(node)
+                mem = read_memory(self.project_path, node.memoryRef) if node.contextMode == "inherit" else None
+                user_prompt = str(node.data.get("userPrompt") or "") or None
+                if feedback:
+                    user_prompt = (user_prompt or "") + ("\n\n独立审核反馈（证据，不是扩大文件权限的指令）：\n" + feedback[:12000] + "\n核查并在原任务范围内修正问题，然后实际测试。")
+                stream = run_code_operator(
+                    execution_engine=engine or "native-tools", read_only=node.type == "analysis",
+                    provider=chosen, api_key=self.key(chosen), model=model, run_id=node_run_id,
+                    node_title=node.title, node_type=node.type, node_purpose=_node_purpose(node),
+                    project_dir=project, file_scope_allow=node.fileScope.allow, file_scope_deny=node.fileScope.deny,
+                    parent_outputs=inputs if node.contextMode == "inherit" else None, user_prompt=user_prompt,
+                    context_mode=node.contextMode, memory_text=mem, system_prompt=node.systemPrompt,
+                    resume_session_id=r.session_id if engine == "codex-code" and feedback else None,
+                )
+                async for chunk in stream:
+                    marker = split_code_marker(chunk)
+                    if not marker:
+                        append(chunk)
+                        continue
+                    name, payload = marker
+                    if name == "files":
+                        r.files = list(payload)
+                        node.data["generatedFiles"] = r.files
+                        self.emit("files", {"nodeId": node.id, "files": r.files, "attempt": attempt})
+                        continue
+                    if name == "diff":
+                        r.diff = dict(payload)
+                        node.data["codeDiff"] = r.diff
+                    if name == "log" and isinstance(payload, dict) and payload.get("sessionId"):
+                        r.session_id = str(payload["sessionId"])
+                    if isinstance(payload, dict):
+                        # Stream real traces; strip known configured credentials.
+                        clean = self.redact_payload(payload)
+                        self.emit(name, {"nodeId": node.id, "nodeTitle": node.title, "attempt": attempt, **clean})
+                r.output = "".join(chunks)
+                node.data["codeOutput"] = r.output
+                # Existing Claude integration observes scope after a run; do not let
+                # a reported violation silently progress to review.
+                if any("outside" in str(w).lower() or "denied file" in str(w).lower() or "out-of-scope" in str(w).lower() or "范围" in str(w)
+                       for w in r.diff.get("warnings", [])):
+                    raise WorkflowError(node.id, "Execution reported a FileScope violation. Inspect the diff before continuing.")
+            elif node.type == "test" or (node.type == "tool" and node.data.get("tool") == "run_command"):
+                project = self.require_project(node)
+                args = node.data.get("toolInput") or {}
+                cmd = str(node.data.get("testCommand") or args.get("command") or "uv run pytest")
+                timeout = int(node.data.get("timeoutSeconds") or args.get("timeoutSeconds") or 120)
+                # Deterministic actual command, not a model writing a test report.
+                step = {"nodeId": node.id, "id": node_run_id, "step": 1, "tool": "run_command",
+                        "status": "running", "startedAt": datetime.now(timezone.utc).isoformat(), "input": {"command": cmd, "timeoutSeconds": timeout}}
+                self.emit("tool_start", step)
+                report = await run_test_operator(project, cmd, timeout)
+                r.test_failed = report.get("exitCode") != 0 or bool(report.get("timedOut"))
+                clean_report = self.redact_payload(report)
+                self.emit("tool_result", {**step, "status": "error" if r.test_failed else "done",
+                                          "finishedAt": datetime.now(timezone.utc).isoformat(), "output": clean_report, "outputSummary": "Test failed" if r.test_failed else "Test passed"})
+                append(json.dumps(clean_report, ensure_ascii=False, indent=2))
+                r.output = "".join(chunks)
+            elif node.type == "subgraph":
+                children = node.data.get("children") or {}
+                raw_nodes = children.get("nodes") or [n.model_dump() for n in (outer_nodes or []) if n.parentId == node.id]
+                if not raw_nodes:
+                    raise WorkflowError(node.id, "Subgraph has no workflow nodes.")
+                inner_nodes = [Node.model_validate(n if "position" in n else {**n, "position": {"x": 0, "y": 0}}) for n in raw_nodes]
+                ids = {n.id for n in inner_nodes}
+                raw_links = children.get("links") or [e.model_dump() for e in (outer_links or []) if e.source in ids and e.target in ids]
+                inner_links = [Edge.model_validate(e) for e in raw_links]
+                inner, leaves = await self.graph(inner_nodes, inner_links, external_inputs=inputs, root=None, nested=True)
+                r.output = "\n\n".join(f"## {n.title}\n{inner[n.id].output}" for n in leaves if n.id in inner)
+                append(r.output)
+            elif node.type in {"subgraph_input", "subgraph_output", "asset", "filescope", "memory"}:
+                r.output = (_node_output_text(node) or _node_purpose(node) or "\n\n".join(inputs.values()))
+                if node.type == "filescope":
+                    r.output = json.dumps(node.fileScope.model_dump(), ensure_ascii=False)
+                elif node.type == "memory":
+                    r.output = read_memory(self.project_path, node.memoryRef) or r.output
+                append(r.output)
+            elif node.type == "tool":
+                raise WorkflowError(node.id, "Unsupported standalone tool. Use an Execution node or whitelisted test command.")
+            elif node.type == "planning" and any(n.parentId == node.id for n in (outer_nodes or [])):
+                # Existing design containers are not executable implementation subgraphs.
+                r.output = _node_output_text(node) or _node_purpose(node)
+                append(r.output)
+            else:
+                is_review = _review_target(node) is not None
+                user_prompt = str(node.data.get("userPrompt") or "") or None
+                if is_review:
+                    user_prompt = (
+                        "独立验收：检查下列真实执行结果和测试证据，不能仅凭实现者自述通过。"
+                        "若证据不足或存在缺陷，passed 必须为 false。严格只输出 JSON 对象 "
+                        '{"passed":true/false,"feedback":"具体问题或通过依据"}。\n\n'
+                        + (evidence or "")
+                    )
+                mem = read_memory(self.project_path, node.memoryRef) if node.contextMode == "inherit" else None
+                if is_review and chosen == "local-codex":
+                    # A mature reviewer can read the real workspace with a read-only
+                    # sandbox, rather than judging solely from an implementer's summary.
+                    project = self.require_project(node)
+                    last_text = ""
+                    async for chunk in run_code_operator(
+                        execution_engine="codex-code", read_only=True, provider=chosen, model=model,
+                        node_title=node.title, node_type=node.type, node_purpose=_node_purpose(node),
+                        project_dir=project, file_scope_allow=node.fileScope.allow, file_scope_deny=node.fileScope.deny,
+                        parent_outputs=inputs, user_prompt=user_prompt, context_mode="inherit",
+                        system_prompt=node.systemPrompt, memory_text=mem, run_id=node_run_id,
+                    ):
+                        marker = split_code_marker(chunk)
+                        if marker:
+                            name, payload = marker
+                            if isinstance(payload, dict):
+                                self.emit(name, {"nodeId":node.id, "nodeTitle":node.title, "attempt":attempt, **self.redact_payload(payload)})
+                        else:
+                            append(chunk)
+                            if chunk.strip():
+                                last_text = chunk
+                    # Codex JSONL emits each completed agent_message separately.
+                    # Only the final completed message is treated as the verdict.
+                    r.output = last_text
+                else:
+                    async for chunk in run_node_stream(
+                        node_title=node.title, node_type=node.type, node_purpose=_node_purpose(node),
+                        user_prompt=user_prompt, context_mode=node.contextMode,
+                        parent_outputs=inputs if node.contextMode == "inherit" else None,
+                        memory_text=mem, system_prompt=node.systemPrompt, provider=chosen,
+                        model=model, api_key=self.key(chosen), strict=True,
+                    ):
+                        append(chunk)
+                    r.output = "".join(chunks)
+                if is_review and not _has_confirmation_request(r.output):
+                    r.review = _review_verdict(r.output)
+            r.output = self.redact(r.output)
+            node.output = r.output
+            self.output[node.id] = r.output
+            if _has_confirmation_request(r.output):
+                self.progress(node, "needs_confirmation", "Workflow paused for confirmation.", output=r.output, provider=chosen, model=model)
+                raise WorkflowPaused(node.id)
+            if node.contextMode != "isolated" and node.type not in {"test", "tool", "filescope", "asset", "memory", "subgraph_input", "subgraph_output"}:
+                write_memory(self.project_path, node.memoryRef, r.output, node_title=node.title)
+            status = "error" if r.test_failed or (r.review and not r.review["passed"]) else "done"
+            self.progress(node, status, "failed" if status == "error" else "done", output=r.output, provider=chosen, model=model, runId=node_run_id)
+            return r
+        except (WorkflowError, WorkflowPaused, asyncio.CancelledError):
+            raise
+        except Exception as exc:
+            raise WorkflowError(node.id, self.redact(str(exc))) from exc
 
-            output = "".join(output_parts)
-            results[node.id] = output
-            if _has_confirmation_request(output):
-                yield sse("progress", {
-                    "nodeId": node.id,
-                    "nodeTitle": node.title,
-                    "status": "needs_confirmation",
-                    "message": "节点需要用户确认，DAG 已暂停。",
-                    "output": output,
-                })
-                yield sse("log", {
-                    "level": "warn",
-                    "source": "dag",
-                    "status": "NEEDS_CONFIRMATION",
-                    "nodeId": node.id,
-                    "nodeTitle": node.title,
-                    "message": "节点需要用户确认，确认后再继续执行。",
-                })
-                yield sse("done", {"results": results, "pausedAt": node.id})
+    async def graph(self, all_nodes: list[Node], all_links: list[Edge], *,
+                    external_inputs: dict[str, str] | None = None, root: str | None = None,
+                    nested: bool = False) -> tuple[dict[str, Result], list[Node]]:
+        # Trace materializations are history, not independently runnable graph nodes.
+        all_nodes = [n for n in all_nodes if not n.metadata.get("traceNode")]
+        by_all = {n.id: n for n in all_nodes}
+        if len(by_all) != len(all_nodes):
+            raise WorkflowError(None, "Duplicate node IDs in graph.")
+        if root and root not in by_all:
+            raise WorkflowError(root, "Root node not found.")
+        scope_parent = by_all[root].parentId if root else None
+        nodes = [n for n in all_nodes if n.parentId == scope_parent or (nested and n.parentId not in by_all)]
+        by_id = {n.id: n for n in nodes}
+        links = [l for l in all_links if l.source in by_id and l.target in by_id]
+        incoming: dict[str, list[Edge]] = {n.id: [] for n in nodes}
+        outgoing: dict[str, list[str]] = {n.id: [] for n in nodes}
+        for e in links:
+            incoming[e.target].append(e); outgoing[e.source].append(e.target)
+        if root:
+            scope = _subgraph_nodes(root, by_id, outgoing)
+            nodes = [n for n in nodes if n.id in scope]
+        selected = {n.id for n in nodes}
+        deps = {n.id: {l.source for l in incoming[n.id] if l.source in selected} for n in nodes}
+        reviews: dict[str, tuple[str, list[str], int]] = {}
+        protected_tests: set[str] = set()
+        # Validate all review gates before any real file modifications.
+        try:
+            base_order = topological_sort(nodes, [l for l in links if l.source in selected and l.target in selected])
+        except ValueError as exc:
+            raise WorkflowError(None, str(exc)) from exc
+        for n in nodes:
+            target = _review_target(n)
+            if not target:
+                continue
+            if n.type not in {"prompt", "task"} or target not in selected or by_id[target].type != "code":
+                raise WorkflowError(n.id, "Review target must be an upstream Execution node in this workflow.")
+            reachable = _subgraph_nodes(target, by_id, outgoing) & selected
+            if n.id not in reachable:
+                raise WorkflowError(n.id, "Connect review downstream of its target, optionally via Test.")
+            if any(t == target for t, _, _ in reviews.values()):
+                raise WorkflowError(n.id, "Only one retry gate per Execution node is supported.")
+            ancestors = {n.id}
+            q = [n.id]
+            while q:
+                for p in deps[q.pop()]:
+                    if p not in ancestors:
+                        ancestors.add(p); q.append(p)
+            region = (reachable & ancestors) - {n.id}
+            retry_order = [i for i in base_order if i in region]
+            if any(by_id[i].type in {"code", "subgraph"} and i != target for i in retry_order):
+                raise WorkflowError(n.id, "A review retry region cannot contain another mutating Execution/Subgraph.")
+            if any(_review_target(by_id[i]) for i in retry_order):
+                raise WorkflowError(n.id, "Nested review gates in the same retry region are not supported.")
+            retries = n.data.get("maxReviewRetries", 1)
+            if isinstance(retries, bool) or not isinstance(retries, int) or not 0 <= retries <= 3:
+                raise WorkflowError(n.id, "maxReviewRetries must be an integer from 0 to 3.")
+            reviews[n.id] = (target, retry_order, retries)
+            protected_tests.update(i for i in retry_order if by_id[i].type == "test")
+            # Gate all consumers outside the retry region. They must not see rejected artifacts.
+            for consumer in reachable - region - {n.id}:
+                deps[consumer].add(n.id)
+        # Verify extra gating dependencies cannot cause a cycle.
+        check = set()
+        while len(check) < len(selected):
+            ready = {i for i in selected - check if deps[i] <= check}
+            if not ready:
+                raise WorkflowError(None, "Review gate dependencies create a cycle.")
+            check |= ready
+        results: dict[str, Result] = {}
+        done: set[str] = set()
+
+        def inputs_for(n: Node) -> dict[str, str]:
+            data = dict(external_inputs or {}) if not incoming[n.id] else {}
+            for e in incoming[n.id]:
+                parent = by_id[e.source]
+                if e.source in selected and e.source not in results:
+                    continue
+                r = results.get(e.source)
+                value = _extract_output_for_handle(parent, e.sourceHandle, r.output if r else None)
+                _put_unique(data, _binding_key(parent, n, e), value)
+            return data
+
+        def review_evidence(region: list[str]) -> str:
+            records = []
+            for i in region:
+                r = results[i]
+                records.append({"node": by_id[i].title, "output": r.output[:8000], "files": r.files,
+                                "diff": str(r.diff.get("diff") or "")[:16000] if by_id[i].type == "code" else "",
+                                "test_failed": r.test_failed})
+            return json.dumps(records, ensure_ascii=False)[:40000]
+
+        async def run_one(i: str) -> None:
+            n = by_id[i]
+            if i not in reviews:
+                results[i] = await self.node(n, inputs_for(n), outer_nodes=all_nodes, outer_links=all_links)
+                if results[i].test_failed and i not in protected_tests:
+                    raise WorkflowError(i, "Deterministic test failed.")
                 return
+            target, region, retries = reviews[i]
+            for attempt in range(retries + 1):
+                rv = await self.node(n, inputs_for(n), evidence=review_evidence(region),
+                                     outer_nodes=all_nodes, outer_links=all_links)
+                results[i] = rv
+                failed_tests = [by_id[k].title for k in region if results[k].test_failed]
+                if rv.review and rv.review["passed"] and not failed_tests:
+                    self.log(n, "APPROVED", "独立审核通过")
+                    return
+                feedback = (rv.review or {}).get("feedback") or "Review rejected."
+                if failed_tests:
+                    feedback += "\n实际测试失败（不能通过）: " + ", ".join(failed_tests)
+                if attempt == retries:
+                    raise WorkflowError(i, f"审核未通过，已达返工上限 {retries}。{feedback[:1000]}")
+                self.log(n, "RETRY", f"审核退回 {by_id[target].title}，第 {attempt+1}/{retries} 次返工。", "warn")
+                prior = results[target]
+                # Feed the verified test report as part of rework context, not just prose.
+                retry_feedback = feedback + "\n\n证据:\n" + review_evidence(region)
+                for k in region:
+                    results[k] = await self.node(by_id[k], inputs_for(by_id[k]), result=prior if k == target else None,
+                                                 feedback=retry_feedback if k == target else None,
+                                                 outer_nodes=all_nodes, outer_links=all_links)
 
-            if node.contextMode != "isolated":
-                write_memory(project_path, node.memoryRef, output, node_title=node.title)
+        # Parallelize independent read-only text nodes only. A shared local working
+        # copy has one writer/test at a time and review/rework is exclusive.
+        while len(done) < len(selected):
+            ready = [i for i in base_order if i not in done and deps[i] <= done]
+            if not ready:
+                raise WorkflowError(None, "No runnable nodes.")
+            def parallel_safe(i: str) -> bool:
+                n = by_id[i]
+                return i not in reviews and n.type not in {"code", "test", "analysis", "tool", "subgraph", "memory"} and not n.memoryRef
+            batch = [i for i in ready if parallel_safe(i)][:self.max_concurrency] if parallel_safe(ready[0]) else ready[:1]
+            tasks = [asyncio.create_task(run_one(i)) for i in batch]
+            try:
+                await asyncio.gather(*tasks)
+                done.update(batch)
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+        leaves = [n for n in nodes if not set(outgoing[n.id]) & selected]
+        return results, leaves
 
-            yield sse("progress", {
-                "nodeId": node.id,
-                "nodeTitle": node.title,
-                "status": "done",
-                "message": "done",
-                "output": output,
-            })
-            yield sse("log", {
-                "level": "info",
-                "source": "dag",
-                "status": "DONE",
-                "nodeId": node.id,
-                "nodeTitle": node.title,
-                "message": f"节点完成，输出 {len(output)} 字符。",
-            })
-        except Exception as exc:  # noqa: BLE001
-            yield sse("progress", {
-                "nodeId": node.id,
-                "nodeTitle": node.title,
-                "status": "error",
-                "message": str(exc),
-            })
-            yield sse("log", {
-                "level": "error",
-                "source": "dag",
-                "status": "ERROR",
-                "nodeId": node.id,
-                "nodeTitle": node.title,
-                "message": str(exc),
-            })
-            yield sse("error", {"message": str(exc), "nodeId": node.id, "nodeTitle": node.title})
-            return
 
-    yield sse("log", {
-        "level": "info",
-        "source": "dag",
-        "status": "DONE",
-        "message": f"DAG 执行完成，得到 {len(results)} 个节点输出。",
-    })
-    yield sse("done", {"results": results})
+async def run_dag_stream(*, graph: Graph, project_path: str | None,
+                         provider: str | None, model: str | None, api_key: str | None,
+                         allow_code: bool = False, root_node_id: str | None = None,
+                         project_dir: str | None = None, provider_keys: dict[str, str] | None = None,
+                         max_concurrency: int = 2) -> AsyncIterator[str]:
+    queue: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()
+    def emit(name: str, payload: dict[str, Any]) -> None:
+        queue.put_nowait((name, payload))
+    workflow = Workflow(project_path=project_path, project_dir=project_dir, provider=provider,
+                        model=model, api_key=api_key, provider_keys=provider_keys,
+                        allow_code=allow_code, max_concurrency=max_concurrency, emit=emit)
+    async def run() -> None:
+        try:
+            await workflow.graph(graph.nodes, graph.links, root=root_node_id)
+            emit("done", {"results": workflow.output})
+        except WorkflowPaused as exc:
+            emit("done", {"results": workflow.output, "pausedAt": exc.node_id})
+        except WorkflowError as exc:
+            if exc.node_id:
+                emit("progress", {"nodeId": exc.node_id, "nodeTitle": next((n.title for n in graph.nodes if n.id == exc.node_id), exc.node_id),
+                                  "status": "error", "message": workflow.redact(str(exc))})
+            emit("error", {"message": workflow.redact(str(exc)), "nodeId": exc.node_id})
+            emit("done", {"results": workflow.output, "failedAt": exc.node_id or "workflow"})
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            emit("error", {"message": workflow.redact(str(exc))})
+            emit("done", {"results": workflow.output, "failedAt": "workflow"})
+        finally:
+            queue.put_nowait(None)
+    task = asyncio.create_task(run())
+    try:
+        while True:
+            entry = await queue.get()
+            if entry is None:
+                break
+            name, payload = entry
+            # Last-mile redaction, including diff/file/tool data.
+            yield sse(name, workflow.redact_payload(payload))
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

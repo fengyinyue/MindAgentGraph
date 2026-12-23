@@ -40,6 +40,7 @@ from app.services.project_scanner import scan_project
 from app.services.runner import run_node_stream
 from app.services.code_runner import cancel_code_run, run_node_claude_code, run_node_native_code, replay_tool_sequence
 from app.services.memory import read_memory, write_memory
+from app.services.operator_runner import run_code_operator
 from app.services.dag_executor import run_dag_stream
 
 app = FastAPI(title="MindAgentGraph Backend", version="0.1.0")
@@ -227,6 +228,7 @@ async def run_node(
                 provider=req.provider,
                 model=req.model,
                 api_key=x_provider_key,
+                strict=req.strict,
             ):
                 output_parts.append(chunk)
                 yield f"event: text\ndata: {json.dumps(chunk, ensure_ascii=False)}\n\n"
@@ -274,7 +276,8 @@ async def run_node_code_analysis(
                 memory_text = read_memory(req.projectPath, req.node.memoryRef)
 
             output_parts: list[str] = []
-            async for chunk in run_node_native_code(
+            async for chunk in run_code_operator(
+                execution_engine=req.executionEngine,
                 node_title=req.node.title,
                 node_type=req.node.type,
                 node_purpose=req.node.purpose or "",
@@ -365,41 +368,24 @@ async def run_node_code(
                 memory_text = read_memory(req.projectPath, req.node.memoryRef)
 
             output_parts: list[str] = []
-            runner = (
-                run_node_claude_code(
-                    node_title=req.node.title,
-                    node_type=req.node.type,
-                    node_purpose=req.node.purpose or "",
-                    project_dir=req.projectDir,
-                    file_scope_allow=req.fileScopeAllow,
-                    file_scope_deny=req.fileScopeDeny,
-                    parent_outputs=req.parentOutputs,
-                    user_prompt=req.userPrompt,
-                    context_mode=req.node.contextMode,
-                    memory_text=memory_text,
-                    system_prompt=req.node.systemPrompt,
-                    model=req.model,
-                    run_id=req.runId,
-                )
-                if req.executionEngine == "claude-code" and not req.readOnly
-                else run_node_native_code(
-                    node_title=req.node.title,
-                    node_type=req.node.type,
-                    node_purpose=req.node.purpose or "",
-                    project_dir=req.projectDir,
-                    file_scope_allow=req.fileScopeAllow,
-                    file_scope_deny=req.fileScopeDeny,
-                    parent_outputs=req.parentOutputs,
-                    user_prompt=req.userPrompt,
-                    context_mode=req.node.contextMode,
-                    memory_text=memory_text,
-                    system_prompt=req.node.systemPrompt,
-                    provider=req.provider,
-                    model=req.model,
-                    api_key=x_provider_key,
-                    run_id=req.runId,
-                    read_only=req.readOnly,
-                )
+            runner = run_code_operator(
+                execution_engine="native-tools" if req.readOnly and "executionEngine" not in req.model_fields_set else req.executionEngine,
+                read_only=req.readOnly,
+                node_title=req.node.title,
+                node_type=req.node.type,
+                node_purpose=req.node.purpose or "",
+                project_dir=req.projectDir,
+                file_scope_allow=req.fileScopeAllow,
+                file_scope_deny=req.fileScopeDeny,
+                parent_outputs=req.parentOutputs,
+                user_prompt=req.userPrompt,
+                context_mode=req.node.contextMode,
+                memory_text=memory_text,
+                system_prompt=req.node.systemPrompt,
+                provider=req.provider,
+                model=req.model,
+                api_key=x_provider_key,
+                run_id=req.runId,
             )
             async for chunk in runner:
                 sse = _marker_to_sse(chunk)
@@ -493,6 +479,9 @@ async def run_dag(
             api_key=x_provider_key,
             allow_code=req.allowCode,
             root_node_id=req.rootNodeId,
+            project_dir=req.projectDir,
+            provider_keys={key: val.get_secret_value() for key, val in req.providerKeys.items()},
+            max_concurrency=req.maxConcurrency,
         ),
         media_type="text/event-stream",
         headers={

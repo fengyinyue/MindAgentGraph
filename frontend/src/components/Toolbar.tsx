@@ -30,7 +30,7 @@ export default function Toolbar() {
   const setProjectDir = useGraphStore((s) => s.setProjectDir);
   const nodes = useGraphStore((s) => s.nodes);
   const links = useGraphStore((s) => s.links);
-  const { runDag, runningId } = useRunNode();
+  const { runDag, cancel, runningId } = useRunNode();
   const toggleLeftPanel = usePanelStore((s) => s.toggleLeft);
   const toggleBottomPanel = usePanelStore((s) => s.toggleBottom);
   const toggleRightPanel = usePanelStore((s) => s.toggleRight);
@@ -120,7 +120,7 @@ export default function Toolbar() {
         <span className="font-semibold text-accent drop-shadow-[0_0_8px_rgba(108,142,239,0.22)]">MindAgentGraph</span>
         <span className="mx-1 h-4 w-px bg-zinc-800/80" />
         <button className={buttonNeutral} onClick={onNew} disabled={runningId !== null}>New</button>
-        <button className={buttonNeutral} onClick={onOpen}>Open</button>
+        <button className={buttonNeutral} onClick={onOpen} disabled={runningId !== null}>Open</button>
         <button className={buttonNeutral} onClick={onSave}>Save</button>
         <button className={buttonNeutral} onClick={onSaveAs}>Save As</button>
         <span className="mx-1 h-4 w-px bg-zinc-800/80" />
@@ -168,14 +168,18 @@ export default function Toolbar() {
             void runDag().catch((e) => alert(e instanceof Error ? e.message : String(e)));
           }}
           disabled={runningId !== null || nodes.length === 0}
-          title="按拓扑顺序执行整张 DAG"
+          title="执行整张 DAG（包括真实代码代理、测试和审核返工）"
         >
           Run DAG
         </button>
+        {runningId?.startsWith("dag:") ? (
+          <button className={buttonNeutral + " text-red-300"} onClick={cancel}>■ Cancel DAG</button>
+        ) : null}
         <span className="mx-1 h-4 w-px bg-zinc-800/80" />
         <button
           className={buttonNeutral}
           onClick={onSelectProjectDir}
+          disabled={runningId !== null}
           title="Project directory for code generation"
         >
           📁 {projectDir ? projectDir.split(/[/\\]/).pop() : "Project Dir"}

@@ -1,0 +1,8 @@
+{
+  "name": "agent-pcg-review",
+  "version": "0.1.0",
+  "rootGraph": "graphs/main.json",
+  "description": "玩具地形寻路 Python 例子：PCG工程工作流，不依赖 Unreal Engine",
+  "createdAt": "2026-12-23T00:00:00.000Z",
+  "updatedAt": "2026-12-23T00:00:00.000Z"
+}

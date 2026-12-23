@@ -224,7 +224,8 @@ function MagGraphNode({ data, selected }: NodeProps<RFNode<MagNodeData>>) {
   const node = data.node;
   const { inputs, outputs } = nodePorts(node);
   const minRows = Math.max(inputs.length, outputs.length, 1);
-  const accent = data.needsConfirmation ? "#f59e0b" : typeColor[node.type] || "#9aa3b2";
+  const isReviewGate = (node.type === "task" || node.type === "prompt") && Boolean(node.data?.reviewTargetNodeId);
+  const accent = data.needsConfirmation || isReviewGate ? "#f59e0b" : typeColor[node.type] || "#9aa3b2";
   const customSystemPrompt = node.systemPrompt ?? "";
   const systemPrompt = customSystemPrompt.trim() ? customSystemPrompt : defaultSystemPromptForNodeType(node.type);
   const showSystemPrompt = customSystemPrompt.trim().length > 0;
@@ -239,8 +240,13 @@ function MagGraphNode({ data, selected }: NodeProps<RFNode<MagNodeData>>) {
     >
       <div className="mag-node-title">
         <span className="truncate">{node.title}</span>
-        <span className="mag-node-type">[{nodeTypeLabel(node.type)}]{data.running ? " ●" : data.needsConfirmation ? " ?" : ""}</span>
+        <span className="mag-node-type">[{isReviewGate ? "Review" : nodeTypeLabel(node.type)}]{data.running ? " ●" : data.needsConfirmation ? " ?" : ""}</span>
       </div>
+      {typeof node.data?.dagAttempt === "number" && node.data.dagAttempt > 0 ? (
+        <div className="px-2 pb-0.5 text-[10px] text-zinc-500">
+          Attempt {node.data.dagAttempt} · {String(node.data.status ?? "")}
+        </div>
+      ) : null}
       {node.purpose && node.purpose.trim() ? (
         <div className="mag-node-purpose" title={node.purpose}>
           {node.purpose}
@@ -452,11 +458,11 @@ export default function Canvas() {
           data: {
             ...n.data,
             node: orig ?? (n.data as MagNodeData).node,
-            running: runningId === n.id,
+            running: runningId === n.id || Boolean(runningId?.startsWith("dag:") && status === "running"),
             needsConfirmation: status === "needs_confirmation",
           },
           style: {
-            opacity: runningId && runningId !== n.id ? 0.6 : 1,
+            opacity: runningId && runningId !== n.id && !runningId.startsWith("dag:") ? 0.6 : 1,
           },
         };
       }),

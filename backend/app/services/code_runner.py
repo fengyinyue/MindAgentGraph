@@ -825,19 +825,25 @@ async def _tool_run_command(project_dir: str, args: dict[str, Any]) -> dict[str,
     timeout = int(args.get("timeoutSeconds") or RUN_COMMAND_DEFAULT_TIMEOUT)
     timeout = max(1, min(timeout, RUN_COMMAND_MAX_TIMEOUT))
     started = datetime.now(timezone.utc)
+    flags = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
     proc = await asyncio.create_subprocess_exec(
         *argv,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         cwd=project_dir,
+        **flags,
     )
     timed_out = False
     try:
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
     except asyncio.TimeoutError:
         timed_out = True
-        proc.kill()
+        await _kill_process_tree(proc, "test-command-timeout")
         stdout, stderr = await proc.communicate()
+    except asyncio.CancelledError:
+        await _kill_process_tree(proc, "test-command-cancel")
+        await proc.communicate()
+        raise
     finished = datetime.now(timezone.utc)
     stdout_text = stdout.decode("utf-8", "replace")
     stderr_text = stderr.decode("utf-8", "replace")
@@ -1084,7 +1090,7 @@ def _claude_code_base_args(model: str | None) -> list[str]:
         args = [
             _find_claude_code_executable(),
             "--print",
-            "--dangerously-skip-permissions",
+            "--permission-mode", "acceptEdits",
             "--no-session-persistence",
             "--output-format",
             "stream-json",
@@ -1258,6 +1264,8 @@ async def run_node_claude_code(
         "warnings": [],
     }
     proc: asyncio.subprocess.Process | None = None
+    result_failure: str | None = None
+    saw_result = False
     try:
         args = _claude_code_base_args(model)
         prompt = _build_claude_code_prompt(
@@ -1411,10 +1419,13 @@ async def run_node_claude_code(
                 continue
 
             if event_type == "result":
+                saw_result = True
                 result_text = event.get("result")
                 if isinstance(result_text, str) and result_text.strip():
                     yield result_text
                 subtype = str(event.get("subtype") or "")
+                if event.get("is_error") or (subtype and subtype != "success"):
+                    result_failure = f"Claude Code result: {subtype or 'error'}"
                 yield _marker("log", {
                     "level": "error" if subtype and subtype != "success" else "info",
                     "source": "code",
@@ -1437,6 +1448,9 @@ async def run_node_claude_code(
         _log_claude(effective_run_id, "EXIT", f"pid={proc.pid} code={proc.returncode}")
         if proc.returncode != 0:
             raise ProviderError(f"Claude Code exited with code {proc.returncode}")
+
+        if result_failure or not saw_result:
+            raise ProviderError(result_failure or "Claude Code did not emit a terminal result")
 
         changed = await _detect_changed_files(project_dir, marker, before_status)
         diff_info = await _capture_code_diff(project_dir, changed, before_status, before_snapshots)
@@ -1465,6 +1479,8 @@ async def run_node_claude_code(
 
     yield _marker("files", changed)
     yield _marker("diff", diff_info)
+    if scope_warnings:
+        raise ProviderError("Claude Code changed files outside FileScope; inspect the diff before continuing.")
 
 
 def _compact_tool_result(result: dict[str, Any]) -> str:
@@ -1647,6 +1663,8 @@ async def run_node_native_code(
                 })
 
                 try:
+                    if read_only and tool_name not in {item["function"]["name"] for item in READ_ONLY_NATIVE_TOOLS}:
+                        raise ValueError(f"Tool is not allowed in read-only analysis: {tool_name}")
                     result, affected = await _execute_native_tool(
                         tool_name=tool_name,
                         args=args,
@@ -1873,3 +1891,13 @@ async def replay_tool_sequence(
 
     yield _marker("files", changed)
     yield _marker("diff", diff_info)
+
+
+async def run_node_codex_code(**kwargs: Any) -> AsyncIterator[str]:
+    """Use the installed mature Codex CLI with MAG's streaming protocol."""
+    from contextlib import aclosing
+    from app.services.codex_runner import run_node_codex_code as runner
+
+    async with aclosing(runner(**kwargs)) as stream:
+        async for chunk in stream:
+            yield chunk
