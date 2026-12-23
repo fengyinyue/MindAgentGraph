@@ -7,16 +7,18 @@ import json
 import os
 import uuid
 import re
+import time
 from datetime import datetime, timezone
 from collections import deque
 from typing import Any, AsyncIterator, Callable
 from dataclasses import dataclass, field
 
-from app.schemas import Edge, Graph, Node
+from app.schemas import Edge, Graph, Node, DispatchPolicy
 from app.services.memory import read_memory, write_memory
 from app.services.runner import run_node_stream
 from app.services.operator_runner import ENGINE_PROVIDER, run_code_operator, run_test_operator, split_code_marker
 from app.services.planner import DEFAULT_MODELS, DEFAULT_PROVIDER
+from app.services.agent_registry import REGISTRY, available, choose_agent, NoEligibleAgent
 
 
 def sse(event: str, data: object) -> str:
@@ -229,6 +231,7 @@ class Result:
     files: list[str] = field(default_factory=list)
     diff: dict[str, Any] = field(default_factory=dict)
     session_id: str | None = None
+    engine: str | None = None
     test_failed: bool = False
     review: dict[str, Any] | None = None
 
@@ -270,7 +273,8 @@ class Workflow:
     def __init__(self, *, project_path: str | None, project_dir: str | None,
                  provider: str | None, model: str | None, api_key: str | None,
                  provider_keys: dict[str, str] | None, allow_code: bool,
-                 max_concurrency: int, emit: Callable[[str, dict[str, Any]], None]):
+                 max_concurrency: int, emit: Callable[[str, dict[str, Any]], None],
+                 dispatch_policy: DispatchPolicy | None = None):
         self.project_path = project_path
         self.project_dir = project_dir
         self.provider = provider or DEFAULT_PROVIDER
@@ -283,6 +287,41 @@ class Workflow:
         self.output: dict[str, str] = {}
         self.attempts: dict[str, int] = {}
         self.run_id = uuid.uuid4().hex
+        self.dispatch_policy = dispatch_policy
+        self.agent_attempts = 0
+        self.readiness = {
+            e for e in dict.fromkeys(dispatch_policy.engines)
+            if available(REGISTRY[e], has_deepseek_key=bool(self.key("deepseek")))
+        } if dispatch_policy else set()
+
+    def role(self, node: Node) -> str | None:
+        if node.type in {"code", "analysis"}:
+            return node.type
+        if _review_target(node):
+            return "review"
+        return None
+
+    def route(self, node: Node, *, prior: str | None = None,
+              reviewer_of: str | None = None) -> tuple[str, str | None, str | None, str | None]:
+        role = self.role(node)
+        if not self.dispatch_policy or role is None:
+            chosen, model, engine = self.config(node)
+            # Existing Codex Review provider is really a read-only CLI.
+            if role == "review" and chosen == "local-codex":
+                engine = "codex-code"
+            return chosen, model, engine, None
+        try:
+            cap, reason = choose_agent(list(dict.fromkeys(self.dispatch_policy.engines)), role,
+                                       self.readiness, prior=prior, reviewer_of=reviewer_of)
+        except NoEligibleAgent as exc:
+            raise WorkflowError(node.id, str(exc)) from exc
+        model = DEFAULT_MODELS.get(cap.provider) if cap.id == "native-tools" else None
+        return cap.provider, model, cap.id, reason
+
+    def reserve_attempt(self, node: Node) -> None:
+        if self.dispatch_policy and self.agent_attempts >= self.dispatch_policy.maxAgentAttempts:
+            raise WorkflowError(node.id, f"Agent attempt budget exhausted ({self.agent_attempts}/{self.dispatch_policy.maxAgentAttempts}); no additional agent launched.")
+        self.agent_attempts += 1
 
     def config(self, node: Node) -> tuple[str, str | None, str | None]:
         engine = None
@@ -341,14 +380,39 @@ class Workflow:
 
     async def node(self, node: Node, inputs: dict[str, str], *, result: Result | None = None,
                    feedback: str | None = None, evidence: str | None = None,
-                   outer_nodes: list[Node] | None = None, outer_links: list[Edge] | None = None) -> Result:
-        chosen, model, engine = self.config(node)
+                   outer_nodes: list[Node] | None = None, outer_links: list[Edge] | None = None,
+                   reviewer_of: str | None = None) -> Result:
+        chosen, model, engine, routing_reason = self.route(
+            node, prior=result.engine if result and feedback else None, reviewer_of=reviewer_of)
+        is_agent = node.type not in {"test", "tool", "subgraph", "subgraph_input", "subgraph_output", "asset", "filescope", "memory"} and not (
+            node.type == "planning" and any(n.parentId == node.id for n in (outer_nodes or [])))
+        if is_agent:
+            self.reserve_attempt(node)
+        started = time.monotonic()
+        usage_events = 0
+        usage_totals: dict[str, int] = {}
+        def observe_usage(payload: dict[str, Any]) -> None:
+            nonlocal usage_events
+            usage_events += 1
+            for field in ("inputTokens", "outputTokens", "cachedInputTokens"):
+                value = payload.get(field)
+                if type(value) is int and value >= 0:
+                    # Claude streams can repeat cumulative counters. Keep the
+                    # largest report rather than pretending they are deltas.
+                    usage_totals[field] = (max(usage_totals.get(field, 0), value)
+                                           if engine == "claude-code" else usage_totals.get(field, 0) + value)
+
         self.attempts[node.id] = self.attempts.get(node.id, 0) + 1
         attempt = self.attempts[node.id]
         node_run_id = f"{self.run_id}:{node.id}:{attempt}"
-        self.progress(node, "running", "running", provider=chosen, model=model, runId=node_run_id)
+        self.progress(node, "running", "running", provider=chosen if is_agent else None, model=model if is_agent else None,
+                      runId=node_run_id, executionEngine=engine, routingReason=routing_reason)
         self.log(node, "RUNNING", f"执行 {node.title} ({engine or chosen}/{model or 'default'})")
-        r = Result(session_id=result.session_id if result else None)
+        if routing_reason:
+            self.log(node, "DISPATCH", f"{engine}: {routing_reason}")
+        # Session IDs are private to an engine: a cross-engine escalation uses
+        # only actual evidence and current workspace, never a foreign session ID.
+        r = Result(session_id=result.session_id if result and result.engine == engine else None, engine=engine)
         chunks: list[str] = []
         def append(chunk: str) -> None:
             chunks.append(chunk)
@@ -389,6 +453,8 @@ class Workflow:
                     if isinstance(payload, dict):
                         # Stream real traces; strip known configured credentials.
                         clean = self.redact_payload(payload)
+                        if name == "usage":
+                            observe_usage(clean)
                         self.emit(name, {"nodeId": node.id, "nodeTitle": node.title, "attempt": attempt, **clean})
                 r.output = "".join(chunks)
                 node.data["codeOutput"] = r.output
@@ -465,6 +531,8 @@ class Workflow:
                         if marker:
                             name, payload = marker
                             if isinstance(payload, dict):
+                                if name == "usage":
+                                    observe_usage(payload)
                                 self.emit(name, {"nodeId":node.id, "nodeTitle":node.title, "attempt":attempt, **self.redact_payload(payload)})
                         else:
                             append(chunk)
@@ -500,6 +568,12 @@ class Workflow:
             raise
         except Exception as exc:
             raise WorkflowError(node.id, self.redact(str(exc))) from exc
+        finally:
+            self.emit("metrics", {"nodeId": node.id, "attempt": attempt,
+                                  "executionEngine": engine, "provider": chosen if is_agent else None,
+                                  "model": model if is_agent else None, "routingReason": routing_reason,
+                                  "durationMs": round((time.monotonic() - started) * 1000),
+                                  "usageEvents": usage_events, **usage_totals})
 
     async def graph(self, all_nodes: list[Node], all_links: list[Edge], *,
                     external_inputs: dict[str, str] | None = None, root: str | None = None,
@@ -569,6 +643,12 @@ class Workflow:
             if not ready:
                 raise WorkflowError(None, "Review gate dependencies create a cycle.")
             check |= ready
+        if self.dispatch_policy:
+            # Refuse before the first write if a role in this DAG has no
+            # available authorized executor. No silent fallback to other APIs.
+            for n in nodes:
+                if self.role(n):
+                    self.route(n)
         results: dict[str, Result] = {}
         done: set[str] = set()
 
@@ -602,7 +682,7 @@ class Workflow:
             target, region, retries = reviews[i]
             for attempt in range(retries + 1):
                 rv = await self.node(n, inputs_for(n), evidence=review_evidence(region),
-                                     outer_nodes=all_nodes, outer_links=all_links)
+                                     outer_nodes=all_nodes, outer_links=all_links, reviewer_of=results[target].engine)
                 results[i] = rv
                 failed_tests = [by_id[k].title for k in region if results[k].test_failed]
                 if rv.review and rv.review["passed"] and not failed_tests:
@@ -649,30 +729,30 @@ async def run_dag_stream(*, graph: Graph, project_path: str | None,
                          provider: str | None, model: str | None, api_key: str | None,
                          allow_code: bool = False, root_node_id: str | None = None,
                          project_dir: str | None = None, provider_keys: dict[str, str] | None = None,
-                         max_concurrency: int = 2) -> AsyncIterator[str]:
+                         max_concurrency: int = 2, dispatch_policy: DispatchPolicy | None = None) -> AsyncIterator[str]:
     queue: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()
     def emit(name: str, payload: dict[str, Any]) -> None:
         queue.put_nowait((name, payload))
     workflow = Workflow(project_path=project_path, project_dir=project_dir, provider=provider,
                         model=model, api_key=api_key, provider_keys=provider_keys,
-                        allow_code=allow_code, max_concurrency=max_concurrency, emit=emit)
+                        allow_code=allow_code, max_concurrency=max_concurrency, emit=emit, dispatch_policy=dispatch_policy)
     async def run() -> None:
         try:
             await workflow.graph(graph.nodes, graph.links, root=root_node_id)
-            emit("done", {"results": workflow.output})
+            emit("done", {"results": workflow.output, "agentAttempts": workflow.agent_attempts})
         except WorkflowPaused as exc:
-            emit("done", {"results": workflow.output, "pausedAt": exc.node_id})
+            emit("done", {"results": workflow.output, "pausedAt": exc.node_id, "agentAttempts": workflow.agent_attempts})
         except WorkflowError as exc:
             if exc.node_id:
                 emit("progress", {"nodeId": exc.node_id, "nodeTitle": next((n.title for n in graph.nodes if n.id == exc.node_id), exc.node_id),
                                   "status": "error", "message": workflow.redact(str(exc))})
             emit("error", {"message": workflow.redact(str(exc)), "nodeId": exc.node_id})
-            emit("done", {"results": workflow.output, "failedAt": exc.node_id or "workflow"})
+            emit("done", {"results": workflow.output, "failedAt": exc.node_id or "workflow", "agentAttempts": workflow.agent_attempts})
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             emit("error", {"message": workflow.redact(str(exc))})
-            emit("done", {"results": workflow.output, "failedAt": "workflow"})
+            emit("done", {"results": workflow.output, "failedAt": "workflow", "agentAttempts": workflow.agent_attempts})
         finally:
             queue.put_nowait(None)
     task = asyncio.create_task(run())

@@ -688,6 +688,42 @@ export async function cancelCodeRun(runId: string): Promise<boolean> {
   return data.cancelled === true;
 }
 
+export interface AgentCapability {
+  id: CodeExecutionEngine;
+  label: string;
+  provider: Provider;
+  roles: ("analysis" | "code" | "review")[];
+  supportsResume: boolean;
+  modelSelection: string;
+  auth: string;
+  available: boolean;
+  authVerified: boolean;
+  requiresApiKey: boolean;
+}
+
+export interface DispatchPolicy {
+  engines: CodeExecutionEngine[];
+  maxAgentAttempts: number;
+}
+
+export interface AgentMetrics {
+  attempt: number;
+  executionEngine?: string | null;
+  routingReason?: string | null;
+  durationMs: number;
+  usageEvents: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  cachedInputTokens?: number;
+}
+
+export async function getAgentCapabilities(): Promise<AgentCapability[]> {
+  const url = await getBackendUrl();
+  const res = await fetch(`${url}/agents/capabilities`);
+  if (!res.ok) throw new Error(`Agent registry HTTP ${res.status}`);
+  return ((await res.json()) as { agents: AgentCapability[] }).agents;
+}
+
 export interface RunDagInput {
   graph: Graph;
   projectPath?: string | null;
@@ -699,6 +735,7 @@ export interface RunDagInput {
   apiKey?: string;
   allowCode?: boolean;
   rootNodeId?: string;
+  dispatchPolicy?: DispatchPolicy;
 }
 
 export interface DagNodeProgress extends Omit<DagProgress, "runId"> {
@@ -710,6 +747,7 @@ export interface DagTerminal {
   results?: Record<string, string>;
   pausedAt?: string;
   failedAt?: string;
+  agentAttempts?: number;
 }
 
 export interface RunDagCallbacks {
@@ -721,6 +759,7 @@ export interface RunDagCallbacks {
   onToolStart?: (nodeId: string, trace: ToolTraceItem) => void;
   onToolResult?: (nodeId: string, trace: ToolTraceItem) => void;
   onUsage?: (nodeId: string, usage: Partial<TokenUsage>) => void;
+  onMetrics?: (nodeId: string, metrics: AgentMetrics) => void;
   onDone: (result: DagTerminal) => void;
   onError: (message: string, nodeId?: string) => void;
   signal?: AbortSignal;
@@ -749,6 +788,7 @@ export async function runDagStream(input: RunDagInput, cb: RunDagCallbacks): Pro
         providerKeys: input.providerKeys ?? {},
         allowCode: input.allowCode ?? false,
         rootNodeId: input.rootNodeId ?? null,
+        dispatchPolicy: input.dispatchPolicy ?? null,
       }),
       signal: cb.signal,
     });
@@ -809,6 +849,9 @@ export async function runDagStream(input: RunDagInput, cb: RunDagCallbacks): Pro
           } else {
             cb.onUsage?.(nodeId, payload as Partial<TokenUsage>);
           }
+        } else if (event.type === "metrics") {
+          const data = parseJson<(AgentMetrics & { nodeId?: string }) | null>(safeData, null);
+          if (data?.nodeId) cb.onMetrics?.(data.nodeId, data);
         } else if (event.type === "done") {
           terminal = true;
           cb.onDone(parseJson<DagTerminal>(safeData, {}));

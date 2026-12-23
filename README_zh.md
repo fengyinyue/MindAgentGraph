@@ -264,3 +264,7 @@ Requirement -> Analysis -> Design -> Execution -> Test -> Review
 ## License
 
 [GNU Affero General Public License v3.0](LICENSE)
+
+### 智能调度（V0.3 / V0.4 Preview）
+
+工具栏「智能调度」可发现本机成熟 Agent、设置本次允许的执行器和优先级、从需求生成带确定性测试及独立审核的五节点修复图，并在审核拒绝后有界升级执行器。运行记录包含实际执行器、耗时及已上报用量。启动次数预算不等于费用上限。详见 [Agent 生产调度说明](doc/agent-scheduling-v0.3.md)。

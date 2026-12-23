@@ -31,6 +31,8 @@ export interface DagProgress {
   attempt?: number;
   provider?: string;
   model?: string;
+  executionEngine?: string;
+  routingReason?: string;
 }
 
 interface MonitorState {

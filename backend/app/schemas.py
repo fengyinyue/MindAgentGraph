@@ -1,5 +1,5 @@
 from typing import Any, Literal, Optional
-from pydantic import BaseModel, Field, SecretStr
+from pydantic import BaseModel, Field, SecretStr, field_validator
 
 NodeType = Literal[
     "prompt", "planning", "subgraph", "subgraph_input", "subgraph_output", "memory", "filescope",
@@ -36,6 +36,11 @@ class RunRecord(BaseModel):
     model: Optional[str] = None
     inputTokens: Optional[int] = None
     outputTokens: Optional[int] = None
+    executionEngine: Optional[str] = None
+    routingReason: Optional[str] = None
+    durationMs: Optional[int] = None
+    usageEvents: Optional[int] = None
+    cachedInputTokens: Optional[int] = None
     error: Optional[str] = None
     changedFiles: list[str] = Field(default_factory=list)
     diff: Optional[str] = None
@@ -103,6 +108,19 @@ class RunNodeInput(BaseModel):
     systemPrompt: Optional[str] = None
 
 
+class DispatchPolicy(BaseModel):
+    # Ordering is deliberate authorization, not a claim of measured quality.
+    engines: list[CodeExecutionEngine] = Field(min_length=1, max_length=4)
+    maxAgentAttempts: int = Field(default=12, ge=1, le=100, strict=True)
+
+    @field_validator("engines")
+    @classmethod
+    def unique_engines(cls, value):
+        if len(set(value)) != len(value):
+            raise ValueError("Dispatch engine allowlist must be unique")
+        return value
+
+
 class RunDagRequest(BaseModel):
     graph: Graph
     projectPath: Optional[str] = None
@@ -111,6 +129,7 @@ class RunDagRequest(BaseModel):
     projectDir: Optional[str] = None
     providerKeys: dict[ProviderName, SecretStr] = Field(default_factory=dict, repr=False)
     maxConcurrency: int = Field(default=2, ge=1, le=4)
+    dispatchPolicy: Optional[DispatchPolicy] = None
     allowCode: bool = False
     rootNodeId: Optional[str] = None
 

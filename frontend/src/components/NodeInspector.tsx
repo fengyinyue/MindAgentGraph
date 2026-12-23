@@ -1199,8 +1199,11 @@ export default function NodeInspector({ view = "props" }: { view?: InspectorView
               {node.runHistory.slice(-5).map((run) => (
                 <div key={run.id} className="rounded bg-canvas px-2 py-1 text-[11px] text-zinc-400">
                   <span className="text-zinc-300">{run.status}</span>
-                  <span className="ml-2">{run.provider ?? "provider"}{run.model ? ` / ${run.model}` : ""}{run.attempt ? ` · attempt ${run.attempt}` : ""}</span>
+                  <span className="ml-2">{run.executionEngine ?? run.provider ?? "provider"}{run.model ? ` / ${run.model}` : ""}{run.attempt ? ` · attempt ${run.attempt}` : ""}</span>
                   <span className="ml-2">{new Date(run.startedAt).toLocaleTimeString()}</span>
+                  {run.durationMs !== undefined ? <span className="ml-2">{(run.durationMs / 1000).toFixed(1)}s</span> : null}
+                  {run.usageEvents ? <span className="ml-2">{run.inputTokens ?? "?"} in / {run.outputTokens ?? "?"} out</span> : null}
+                  {run.routingReason && <div className="text-zinc-500 mt-0.5">{run.routingReason}</div>}
                   {run.diff ? <span className="ml-2 text-emerald-400">diff</span> : null}
                 </div>
               ))}

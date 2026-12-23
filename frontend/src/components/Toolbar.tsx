@@ -6,6 +6,7 @@ import { useRunNode } from "@/hooks/useRunNode";
 import { autoLayoutGraph } from "@/utils/layout";
 import { allowedNodeTypes, type NodeBase, type ProjectMeta } from "@shared/types";
 import SettingsPanel from "./SettingsPanel";
+import DispatchPanel from "./DispatchPanel";
 
 const buttonNeutral = "mag-button";
 const buttonPrimary = "mag-button mag-button-primary";
@@ -20,6 +21,7 @@ function nodeTypeTitle(type: NodeBase["type"]): string {
 
 export default function Toolbar() {
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [dispatchOpen, setDispatchOpen] = useState(false);
   const setGraph = useGraphStore((s) => s.setGraph);
   const setProjectPath = useGraphStore((s) => s.setProjectPath);
   const projectMeta = useGraphStore((s) => s.projectMeta);
@@ -172,6 +174,7 @@ export default function Toolbar() {
         >
           Run DAG
         </button>
+        <button className={buttonPrimary} disabled={runningId !== null} onClick={()=>setDispatchOpen(true)} title="Agent capability registry, prioritized routing and retry budget">智能调度</button>
         {runningId?.startsWith("dag:") ? (
           <button className={buttonNeutral + " text-red-300"} onClick={cancel}>■ Cancel DAG</button>
         ) : null}
@@ -218,6 +221,10 @@ export default function Toolbar() {
           ⚙
         </button>
       </div>
+      {dispatchOpen && <DispatchPanel onClose={()=>setDispatchOpen(false)} onRun={policy=>{
+        setDispatchOpen(false);
+        void runDag(undefined, policy).catch(e=>alert(e instanceof Error ? e.message : String(e)));
+      }}/>}
       <SettingsPanel open={settingsOpen} onClose={() => setSettingsOpen(false)} />
     </>
   );

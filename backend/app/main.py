@@ -42,6 +42,7 @@ from app.services.code_runner import cancel_code_run, run_node_claude_code, run_
 from app.services.memory import read_memory, write_memory
 from app.services.operator_runner import run_code_operator
 from app.services.dag_executor import run_dag_stream
+from app.services.agent_registry import capabilities
 
 app = FastAPI(title="MindAgentGraph Backend", version="0.1.0")
 
@@ -465,6 +466,11 @@ async def run_tool_sequence(req: ToolSequenceRequest) -> StreamingResponse:
     )
 
 
+@app.get("/agents/capabilities")
+async def agent_capabilities():
+    return {"agents": capabilities()}
+
+
 @app.post("/run/dag")
 async def run_dag(
     req: RunDagRequest,
@@ -482,6 +488,7 @@ async def run_dag(
             project_dir=req.projectDir,
             provider_keys={key: val.get_secret_value() for key, val in req.providerKeys.items()},
             max_concurrency=req.maxConcurrency,
+            dispatch_policy=req.dispatchPolicy,
         ),
         media_type="text/event-stream",
         headers={

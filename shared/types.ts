@@ -112,6 +112,11 @@ export interface RunRecord {
   model?: string;
   inputTokens?: number;
   outputTokens?: number;
+  executionEngine?: string;
+  routingReason?: string;
+  durationMs?: number;
+  usageEvents?: number;
+  cachedInputTokens?: number;
   /** 1-based attempt in a DAG run; a review retry is a separate record. */
   attempt?: number;
   dagRunId?: string;

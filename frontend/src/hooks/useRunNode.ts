@@ -1,7 +1,7 @@
 import { useCallback } from "react";
 import { create } from "zustand";
 import { cancelCodeRun, expandModules, expandPlan, replayToolSequence, runDagStream, runNodeCode, runNodeStream } from "@/api/backend";
-import type { CodeDiffInfo, ExpandPlanResult, ToolStep } from "@/api/backend";
+import type { CodeDiffInfo, ExpandPlanResult, ToolStep, DispatchPolicy } from "@/api/backend";
 import { codeExecutionEngine, resolveNodeModel, upstreamNodeIds } from "@/utils/nodeExecution";
 import { collectToolSteps } from "@/utils/toolSteps";
 import { useSkillStore } from "@/store/skillStore";
@@ -1402,7 +1402,7 @@ export function useRunNode() {
     [setRunning],
   );
 
-  const runDag = useCallback(async (rootNodeId?: string): Promise<boolean> => {
+  const runDag = useCallback(async (rootNodeId?: string, dispatchPolicy?: DispatchPolicy): Promise<boolean> => {
     if (dagActive || useRunState.getState().runningId) return false;
     const state = useGraphStore.getState();
     const provider = useProviderStore.getState().provider;
@@ -1474,7 +1474,7 @@ export function useRunNode() {
       return false;
     }
     if (projectRequired && !window.confirm(
-      `执行 DAG 将在以下工程目录运行代码代理和测试，可能实际修改文件。审核失败时可能按节点设置自动返工。\n\n${state.projectDir}\n\n请确认已备份或使用隔离工作副本，继续？`,
+      `执行 DAG 将在以下工程目录运行代码代理和测试，可能实际修改文件。审核失败时可能按节点设置自动返工。\n\n${state.projectDir}\n\n${dispatchPolicy ? `智能调度将覆盖 Analysis / Execution / Review Gate 的执行器，允许这些引擎读取任务上下文：${dispatchPolicy.engines.join(" → ")}；最多 ${dispatchPolicy.maxAgentAttempts} 次 Agent 节点启动（不等于费用上限）。\n\n` : ""}请确认已备份或使用隔离工作副本，继续？`,
     )) return false;
     const runId = crypto.randomUUID();
     const ctrl = new AbortController();
@@ -1510,7 +1510,7 @@ export function useRunNode() {
       await runDagStream(
         {
           graph, projectPath: state.projectPath, projectDir: state.projectDir,
-          provider, model, providerKeys, apiKey, allowCode: true, rootNodeId,
+          provider, model, providerKeys, apiKey, allowCode: true, rootNodeId, dispatchPolicy,
         },
         {
           onText: (nodeId, chunk) => {
@@ -1533,7 +1533,8 @@ export function useRunNode() {
               appendRunRecord(node, {
                 id: recordId, dagRunId: runId, attempt, startedAt: new Date().toISOString(),
                 status: "running", provider: progress.provider ?? configured.provider,
-                model: progress.model ?? configured.model,
+                model: progress.executionEngine ? (progress.model ?? undefined) : progress.model ?? configured.model,
+                executionEngine: progress.executionEngine ?? undefined, routingReason: progress.routingReason ?? undefined,
               });
               setNodeOutput(id, "");
               useGraphStore.getState().patchNodeData(id, {
@@ -1580,6 +1581,16 @@ export function useRunNode() {
             useMonitorStore.getState().addTokenUsage({ ...usage, nodeId });
             updateLatestRecord(nodeId, { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens });
           },
+          onMetrics: (nodeId, metrics) => {
+            if (attemptRecords.get(nodeId)?.attempt !== metrics.attempt) return;
+            updateLatestRecord(nodeId, {
+              executionEngine: metrics.executionEngine ?? undefined,
+              routingReason: metrics.routingReason ?? undefined,
+              durationMs: metrics.durationMs, usageEvents: metrics.usageEvents,
+              inputTokens: metrics.inputTokens, outputTokens: metrics.outputTokens,
+              cachedInputTokens: metrics.cachedInputTokens,
+            });
+          },
           onLog: (entry) => useMonitorStore.getState().addLog({
             level: entry.level ?? "info", source: "dag",
             status: entry.status, nodeId: entry.nodeId, nodeTitle: entry.nodeTitle,
@@ -1593,7 +1604,7 @@ export function useRunNode() {
             useMonitorStore.getState().addLog({
               level: ok ? "info" : "warn", source: "dag",
               status: ok ? "DONE" : result.pausedAt ? "PAUSED" : "FAILED",
-              message: ok ? "DAG run done" : result.pausedAt ? "DAG paused for user confirmation" : "DAG did not complete successfully.",
+              message: (ok ? "DAG run done" : result.pausedAt ? "DAG paused for user confirmation" : "DAG did not complete successfully.") + (typeof result.agentAttempts === "number" ? ` · Agent launches: ${result.agentAttempts}` : ""),
             });
           },
           onError: (message, nodeId) => {
