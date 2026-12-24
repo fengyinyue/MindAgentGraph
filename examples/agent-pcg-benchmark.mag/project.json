@@ -1,0 +1,8 @@
+{
+  "name": "agent-pcg-benchmark",
+  "version": "0.1.0",
+  "rootGraph": "graphs/main.json",
+  "description": "同一可验证路网算法输入、多模型基准、私有 Git 集成",
+  "createdAt": "2026-12-23T00:00:00.000Z",
+  "updatedAt": "2026-12-23T00:00:00.000Z"
+}

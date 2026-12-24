@@ -123,15 +123,28 @@ class AgentRate(BaseModel):
     outputPerMillion: float = Field(ge=0, le=10000, allow_inf_nan=False)
 
 
+class BenchmarkTrial(BaseModel):
+    pairId: str = Field(pattern=r"^[a-f0-9]{64}$")
+    caseId: str = Field(pattern=r"^[a-f0-9]{64}$")
+    engine: CodeExecutionEngine
+    mode: Literal["live-cli", "fixture"]
+    outcome: Literal["passed", "rejected", "inconclusive"]
+    durationMs: int = Field(ge=0, le=86_400_000)
+    inputTokens: Optional[int] = Field(default=None, ge=0, le=100_000_000)
+    outputTokens: Optional[int] = Field(default=None, ge=0, le=100_000_000)
+
+
 class DispatchPolicy(BaseModel):
     # Ordering is deliberate authorization, not a claim of measured quality.
     engines: list[CodeExecutionEngine] = Field(min_length=1, max_length=4)
     maxAgentAttempts: int = Field(default=12, ge=1, le=100, strict=True)
-    strategy: Literal["priority", "validated"] = "priority"
+    strategy: Literal["priority", "validated", "paired"] = "priority"
     parallelWorkers: Optional[int] = Field(default=None, ge=2, le=4, strict=True)
     parallelDistribution: Literal["spread", "ranked"] = "spread"
     history: list[AgentEvidence] = Field(default_factory=list, max_length=120)
     rates: dict[CodeExecutionEngine, AgentRate] = Field(default_factory=dict)
+    benchmarks: list[BenchmarkTrial] = Field(default_factory=list, max_length=240)
+    queueWallSeconds: Optional[int] = Field(default=None, ge=30, le=86400, strict=True)
 
     @field_validator("engines")
     @classmethod

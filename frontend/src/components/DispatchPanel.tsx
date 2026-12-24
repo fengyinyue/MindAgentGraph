@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { createAgentPlan, getAgentCapabilities, type AgentCapability, type DispatchPolicy, type AgentPlanInput, type AgentPlanResult, type AgentRate } from "@/api/backend";
+import { createAgentPlan, getAgentCapabilities, type AgentCapability, type DispatchPolicy, type AgentPlanInput, type AgentPlanResult, type AgentRate, type BenchmarkTrial } from "@/api/backend";
+import DurableQueuePanel from "@/components/DurableQueuePanel";
 import { useGraphStore } from "@/store/graphStore";
 import { useKeyStore } from "@/store/keyStore";
 import { useDispatchHistoryStore } from "@/store/dispatchHistoryStore";
@@ -51,7 +52,10 @@ export default function DispatchPanel({ onClose, onRun }: {
   const [parallelWorkers,setParallelWorkers]=useState(0);
   const [parallelDistribution,setParallelDistribution]=useState<"spread"|"ranked">("spread");
   const workspace=useMonitorStore(s=>s.workspaceRun);
-  const [strategy, setStrategy] = useState<"priority" | "validated">("priority");
+  const [strategy, setStrategy] = useState<"priority" | "validated" | "paired">("priority")
+  const [benchmarks,setBenchmarks]=useState<BenchmarkTrial[]>([]);
+  const [benchmarkError,setBenchmarkError]=useState("");
+  const [wallSeconds,setWallSeconds]=useState(0);
   const [rateDrafts, setRateDrafts] = useState<Partial<Record<CodeExecutionEngine,{input:string;output:string}>>>({});
   const [planner, setPlanner] = useState<CodeExecutionEngine>("deepseek-harness");
   const [approvedTests, setApprovedTests] = useState("python -m pytest");
@@ -87,9 +91,30 @@ export default function DispatchPanel({ onClose, onRun }: {
     if(d && d.input.trim()!=="" && d.output.trim()!=="" && [Number(d.input),Number(d.output)].every(v=>Number.isFinite(v)&&v>=0&&v<=10000))
       rates[id]={inputPerMillion:Number(d.input),outputPerMillion:Number(d.output)};
   }
+  const loadBenchmark=async(file:File)=>{
+    setBenchmarkError("");
+    try{
+      if(file.size>1000000)throw new Error("报告不得超过 1 MB");
+      const data=JSON.parse(await file.text()) as {schema?:unknown;trials?:unknown};
+      if(data.schema!=="mag-benchmark-v1"||!Array.isArray(data.trials)||data.trials.length>240)throw new Error("无效的 benchmark-v1 报告");
+      const parsed:BenchmarkTrial[]=data.trials.map((row:Record<string,unknown>)=>{
+        if(!row||!order.includes(row.engine as CodeExecutionEngine)||!["live-cli","fixture"].includes(String(row.mode))||
+          !["passed","rejected","inconclusive"].includes(String(row.outcome))||!(/^[a-f0-9]{64}$/.test(String(row.caseId)))||
+          !(/^[a-f0-9]{64}$/.test(String(row.pairId)))||typeof row.durationMs!=="number"||!Number.isInteger(row.durationMs)||
+          row.durationMs<0||row.durationMs>86400000)throw new Error("基准记录格式错误");
+        const tok=(v:unknown)=>typeof v==="number"&&Number.isInteger(v)&&v>=0&&v<=100000000?v:null;
+        return {pairId:String(row.pairId),caseId:String(row.caseId),engine:row.engine as CodeExecutionEngine,
+          mode:row.mode as BenchmarkTrial["mode"],outcome:row.outcome as BenchmarkTrial["outcome"],
+          durationMs:row.durationMs,inputTokens:tok(row.inputTokens),outputTokens:tok(row.outputTokens)};
+      });
+      setBenchmarks(parsed);
+    }catch(e){setBenchmarkError(String(e));}
+  };
   const policy: DispatchPolicy = {engines:checked,maxAgentAttempts:budget,strategy,
     ...(parallelWorkers ? {parallelWorkers,parallelDistribution} : {}),
-    ...(strategy==="validated" ? {history:evidence.map(({id: _id,...other})=>other),rates} : {})};
+    ...(strategy==="validated" ? {history:evidence.map(({id: _id,...other})=>other),rates} : {}),
+    ...(strategy==="paired" ? {benchmarks,rates} : {}),
+    ...(wallSeconds>=30&&wallSeconds<=86400&&Number.isInteger(wallSeconds)?{queueWallSeconds:wallSeconds}:{})};
   const generatePlan = async () => {
     if(!projectDir || !activePlanner || !goal.trim() || !paths.length || !planningTests.length) return;
     const input: AgentPlanInput={projectDir,goal:goal.trim(),plannerEngine:activePlanner,allowedFiles:paths,testCommands:planningTests,
@@ -160,8 +185,15 @@ export default function DispatchPanel({ onClose, onRun }: {
         </div>
         <div className="my-4 border-t border-zinc-700 pt-3">
           <label className="flex items-center gap-3">本次 Agent 节点启动预算 <input aria-label="Agent 启动预算" className="mag-input w-20" type="number" min={1} max={100} value={budget} onChange={e=>setBudget(Number(e.target.value))}/></label>
-          <label className="block mt-3">调度策略 <select aria-label="调度策略" className="mag-input ml-2" value={strategy} onChange={e=>setStrategy(e.target.value as "priority"|"validated")}><option value="priority">人工优先级</option><option value="validated">按已验收历史自适应</option></select></label>
-          {strategy==="validated"&&<div className="mt-2 text-xs border border-zinc-700 rounded p-3">
+          <label className="block mt-3">调度策略 <select aria-label="调度策略" className="mag-input ml-2" value={strategy} onChange={e=>setStrategy(e.target.value as "priority"|"validated"|"paired")}><option value="priority">人工优先级</option><option value="validated">按已验收历史自适应</option><option value="paired">同任务基准排序（V0.7）</option></select></label>
+          {strategy==="paired"&&<div className="mt-2 text-xs border border-zinc-700 rounded p-3">
+            <p className="text-zinc-400">导入本机 CLI 基准报告。同一输入、同一验收测试，至少 3 组所有候选都完成的 live-cli 对照；质量优先，费用估算及耗时次之。fixture 或不确定结果不参与排序。</p>
+            <input aria-label="导入基准报告" type="file" accept=".json,application/json" className="mt-2" onChange={e=>{const f=e.target.files?.[0];if(f)void loadBenchmark(f);}}/>
+            {benchmarkError&&<p role="alert" className="text-red-300">{benchmarkError}</p>}
+            <p className="mt-1">已导入 {benchmarks.length} 条：live-cli {benchmarks.filter(b=>b.mode==="live-cli").length} / fixture {benchmarks.filter(b=>b.mode==="fixture").length}。报告由本机操作者提交，并非模型身份或账单认证。</p>
+            {checked.map(id=><p key={id}>{id}：{benchmarks.filter(b=>b.mode==="live-cli"&&b.engine===id&&b.outcome==="passed").length} 通过 / {benchmarks.filter(b=>b.mode==="live-cli"&&b.engine===id).length} 条 live-cli</p>)}
+          </div>}
+          {strategy!=="priority"&&<div className="mt-2 text-xs border border-zinc-700 rounded p-3">
             <p className="text-zinc-400">仅依据真实测试+独立审核的已验收写入尝试。每个候选至少 3 条，数据不足保留优先级；质量优先，再看可比费用估算及耗时。</p>
             <p className="mt-1">本机无内容统计：{evidence.length} 条 <button className="mag-button ml-2" onClick={()=>{if(window.confirm("清空本机调度统计？不会删除图文件。"))clearEvidence();}}>清空统计</button></p>
             {checked.map(id=><div key={id} className="flex flex-wrap items-center gap-1 mt-2 text-zinc-400"><span className="w-40">{id} · {evidence.filter(e=>e.engine===id&&e.outcome==="passed").length}/{evidence.filter(e=>e.engine===id).length} 验收</span>
@@ -178,7 +210,7 @@ export default function DispatchPanel({ onClose, onRun }: {
             {parallelWorkers>0&&<div><label className="block mt-2 text-xs">并行分配 <select aria-label="并行分配" className="mag-input ml-2" value={parallelDistribution} onChange={e=>setParallelDistribution(e.target.value as "spread"|"ranked")}><option value="spread">分散到不同已授权 Agent</option><option value="ranked">按优先级/历史集中</option></select></label><p className="mt-1 text-xs text-amber-300">所有模块共用上面的 Agent 启动预算；需要独立测试。启用并行可能同时消耗多个 Agent 的账号额度。</p></div>}
           </div>
           {workspace&&<div className="my-3 border border-zinc-700 rounded-lg p-3" aria-label="隔离工作区运行结果">
-            <div className="flex items-center gap-2"><strong>最近隔离运行</strong><span className={workspace.status==="ready"?"text-emerald-400":workspace.status==="conflict"||workspace.status==="failed"?"text-red-300":"text-zinc-400"}>{({ready:"已验收交付",conflict:"集成冲突",failed:"失败",paused:"待确认",cancelled:"已取消",cancel_requested:"已请求取消",preflight:"检查",preparing:"准备",running:"运行中",validating:"最终验收"})[workspace.status]}</span></div>
+            <div className="flex items-center gap-2"><strong>最近隔离运行</strong><span className={workspace.status==="ready"?"text-emerald-400":workspace.status==="conflict"||workspace.status==="failed"?"text-red-300":"text-zinc-400"}>{({ready:"已验收交付",conflict:"集成冲突",failed:"失败",paused:"待确认",cancelled:"已取消",cancel_requested:"已请求取消",preflight:"检查",preparing:"准备",running:"运行中",validating:"最终验收",awaiting_review:"待人工验收"})[workspace.status]}</span></div>
             {workspace.error&&<p className="mt-1 text-xs text-red-300 break-all">{workspace.error}</p>}
             {workspace.conflicts?.length ? <p className="mt-1 text-xs text-red-300">冲突：{workspace.conflicts.join(", ")}{workspace.integrationClean===false?"（集成目录可能仍有冲突状态）":""}</p>:null}
             {workspace.modules.map(m=><div key={m.id} className="mt-2 text-xs border-t border-zinc-700 pt-1"><strong>{m.title}</strong> · {m.status} {m.writerEngine??m.assignedEngine??""} {m.commit? `· ${m.commit.slice(0,10)}`:""}<div className="text-zinc-500 break-all">{m.workDir}</div>{m.error&&<p className="text-red-300">{m.error}</p>}</div>)}
@@ -187,6 +219,11 @@ export default function DispatchPanel({ onClose, onRun }: {
             {[["集成目录",workspace.integrationDir],["运行记录",workspace.manifest],["通过验收的补丁",workspace.patch]].map(([label,value])=>value&&<label key={label} className="block mt-2 text-xs">{label}<input className="mag-input w-full mt-1" value={value} readOnly onFocus={e=>e.target.select()}/></label>)}
             {workspace.integrationCommit&&<p className="text-xs text-zinc-500 mt-1">集成 Commit：{workspace.integrationCommit}</p>}
           </div>}
+          <label className="block my-2 text-xs">队列任务时限（秒，0 为不限）
+            <input aria-label="队列任务时限" className="mag-input ml-2 w-24" type="number" min={0} max={86400} value={wallSeconds} onChange={e=>setWallSeconds(Number(e.target.value))}/>
+            <span className="ml-2 text-zinc-500">仅后台队列，至少 30 秒；到时请求取消，非精确模型计费上限。</span>
+          </label>
+          <DurableQueuePanel policy={policy} canSubmit={covers && !loading && !planning && !!nodes.length && Number.isInteger(budget) && budget>=1 && budget<=100 && (wallSeconds===0 || (Number.isInteger(wallSeconds)&&wallSeconds>=30&&wallSeconds<=86400))}/>
           <p className="text-xs text-zinc-400 mt-2">覆盖分析、实施、独立审核；审核不通过时按顺序升级，下一个引擎不会继承之前的 Session ID。其他文本节点仍用原有 Provider。预算限制启动次数，不是 Token 或金额硬上限。</p>
           {checked.length > 0 && !covers && <p className="text-amber-300 text-xs mt-2">当前选择缺少分析、实施或审核能力，完整修复流程不可运行。</p>}
           <button className="mag-button mag-button-primary mt-3" disabled={planning || !covers || !nodes.length || !projectDir || !Number.isInteger(budget) || budget<1 || budget>100 || loading} onClick={()=>onRun(policy)}>运行智能调度</button>

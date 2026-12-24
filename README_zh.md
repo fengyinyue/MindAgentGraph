@@ -272,3 +272,7 @@ Requirement -> Analysis -> Design -> Execution -> Test -> Review
 V0.4 增加了经确认的只读多模块规划、针对性 pytest、模块依赖审核和本机验收统计驱动的可解释自动路由。详见 [V0.4 多模块规划与验收驱动调度](doc/agent-scheduling-v0.4.md)。
 
 V0.5 新增独立 Git 工作区并行开发、多 Agent 分散分配、审核后集成、真实冲突检测、最终验收和本地补丁交付。不自动修改原仓库。[V0.5 设计及验收记录](doc/agent-scheduling-v0.5.md)。
+
+V0.6 新增持久化后台队列、中断记录、同基线重新授权重跑与人工验收后补丁交付。[V0.6 设计及验收记录](doc/agent-scheduling-v0.6.md)。
+
+V0.7 新增同一任务双 CLI 基准、独立 holdout、配对证据驱动的调度及可选队列时限；测试替身不参与真实基准排序。[V0.7 设计及可复现案例](doc/agent-scheduling-v0.7.md)。

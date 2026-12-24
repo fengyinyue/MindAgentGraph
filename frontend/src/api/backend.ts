@@ -712,10 +712,17 @@ export interface AgentEvidence {
 
 export interface AgentRate { inputPerMillion: number; outputPerMillion: number }
 
+export interface BenchmarkTrial {
+  pairId: string; caseId: string; engine: CodeExecutionEngine;
+  mode: "live-cli"|"fixture"; outcome: "passed"|"rejected"|"inconclusive";
+  durationMs: number; inputTokens?: number|null; outputTokens?: number|null;
+}
 export interface DispatchPolicy {
   engines: CodeExecutionEngine[];
   maxAgentAttempts: number;
-  strategy?: "priority" | "validated";
+  strategy?: "priority" | "validated" | "paired";
+  benchmarks?: BenchmarkTrial[];
+  queueWallSeconds?: number;
   parallelWorkers?: number;
   parallelDistribution?: "spread" | "ranked";
   history?: AgentEvidence[];
@@ -795,7 +802,7 @@ export interface DagNodeProgress extends Omit<DagProgress, "runId"> {
 }
 
 export interface WorkspaceRun {
-  status: "preflight" | "preparing" | "running" | "validating" | "ready" | "failed" | "conflict" | "paused" | "cancelled" | "cancel_requested";
+  status: "preflight" | "preparing" | "running" | "validating" | "awaiting_review" | "ready" | "failed" | "conflict" | "paused" | "cancelled" | "cancel_requested";
   runId?: string;
   runDir?: string;
   integrationDir?: string;
@@ -810,6 +817,43 @@ export interface WorkspaceRun {
   error?: string;
   conflicts?: string[];
   modules: { id: string; title: string; status: string; dependsOn: string[]; workDir?: string; baseCommit?: string; commit?: string; integratedCommit?: string; assignedEngine?: string; writerEngine?: string; files?: string[]; conflicts?: string[]; error?: string }[];
+}
+
+export interface DurableJob {
+  id: string;
+  status: "queued"|"running"|"cancel_requested"|"awaiting_review"|"ready"|"failed"|"conflict"|"cancelled"|"interrupted"|"paused"|"rejected";
+  createdAt: number;
+  updatedAt: number;
+  baseCommit: string;
+  engines: CodeExecutionEngine[];
+  modulesCount: number;
+  maxAgentAttempts: number;
+  retryOf?: string | null;
+  note?: string;
+  workspace?: WorkspaceRun;
+}
+async function queueRequest<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch((await getBackendUrl()) + "/agents/queue" + path, init);
+  if (!res.ok) {
+    const data = await res.json().catch(()=>({})) as {detail?:unknown};
+    throw new Error(typeof data.detail==="string"?data.detail:"Queue HTTP "+res.status);
+  }
+  return await res.json() as T;
+}
+export async function listDurableJobs(projectDir: string): Promise<DurableJob[]> {
+  return (await queueRequest<{jobs:DurableJob[]}>("?"+new URLSearchParams({projectDir}))).jobs;
+}
+export async function enqueueDurableJob(req: RunDagInput, retryOf?:string): Promise<DurableJob> {
+  return queueRequest<DurableJob>(retryOf?"?"+new URLSearchParams({retryOf}):"",{
+    method:"POST",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({...req,allowCode:true,apiKey:undefined}),
+  });
+}
+export async function cancelDurableJob(projectDir:string,id:string): Promise<DurableJob> {
+  return queueRequest<DurableJob>("/"+encodeURIComponent(id)+"/cancel?"+new URLSearchParams({projectDir}),{method:"POST"});
+}
+export async function reviewDurableJob(projectDir:string,id:string,approve:boolean): Promise<DurableJob> {
+  return queueRequest<DurableJob>("/"+encodeURIComponent(id)+"/decision?"+new URLSearchParams({projectDir,approve:String(approve),confirmed:"true"}),{method:"POST"});
 }
 
 export interface DagTerminal {

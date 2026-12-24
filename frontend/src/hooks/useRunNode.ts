@@ -1475,7 +1475,7 @@ export function useRunNode() {
       return false;
     }
     if (projectRequired && !window.confirm(
-      `${dispatchPolicy?.parallelWorkers ? `隔离并行模式：从干净的 Git 源仓库克隆到相邻 .mag-runs 目录，最多 ${dispatchPolicy.parallelWorkers} 个独立工作区并发，${dispatchPolicy.parallelDistribution==="ranked"?"按优先级/历史集中执行":"分散到不同已授权 Agent"}；只在私有副本中修改、审核、集成与测试。不会向源仓库提交或推送。源仓库必须已提交且没有未跟踪内容，不支持 LFS/子模块/跟踪的符号链接；最终产物为独立检出与补丁。` : "执行 DAG 将在以下工程目录运行代码代理和测试，可能实际修改文件。审核失败时可能按节点设置自动返工。"}\n\n${state.projectDir}\n\n${dispatchPolicy ? `智能调度将覆盖 Analysis / Execution / Review Gate 的执行器，允许这些引擎读取任务上下文：${dispatchPolicy.engines.join(" → ")}；策略：${dispatchPolicy.strategy === "validated" ? "按已验收历史进行排序" : "手动优先级"}；最多 ${dispatchPolicy.maxAgentAttempts} 次 Agent 节点启动（不等于费用上限）。\n\n` : ""}请确认已备份或使用隔离工作副本，继续？`,
+      `${dispatchPolicy?.parallelWorkers ? `隔离并行模式：从干净的 Git 源仓库克隆到相邻 .mag-runs 目录，最多 ${dispatchPolicy.parallelWorkers} 个独立工作区并发，${dispatchPolicy.parallelDistribution==="ranked"?"按优先级/历史集中执行":"分散到不同已授权 Agent"}；只在私有副本中修改、审核、集成与测试。不会向源仓库提交或推送。源仓库必须已提交且没有未跟踪内容，不支持 LFS/子模块/跟踪的符号链接；最终产物为独立检出与补丁。` : "执行 DAG 将在以下工程目录运行代码代理和测试，可能实际修改文件。审核失败时可能按节点设置自动返工。"}\n\n${state.projectDir}\n\n${dispatchPolicy ? `智能调度将覆盖 Analysis / Execution / Review Gate 的执行器，允许这些引擎读取任务上下文：${dispatchPolicy.engines.join(" → ")}；策略：${dispatchPolicy.strategy === "validated" ? "按已验收历史进行排序" : dispatchPolicy.strategy === "paired" ? "同任务基准排序" : "手动优先级"}；最多 ${dispatchPolicy.maxAgentAttempts} 次 Agent 节点启动（不等于费用上限）。\n\n` : ""}请确认已备份或使用隔离工作副本，继续？`,
     )) return false;
     const runId = crypto.randomUUID();
     const ctrl = new AbortController();

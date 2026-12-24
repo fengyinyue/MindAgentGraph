@@ -271,3 +271,7 @@ The toolbar's smart-dispatch panel discovers supported local executors, lets you
 V0.4 adds opt-in read-only multi-module planning, targeted pytest, dependency review gates, and evidence-based routing from local validated-run statistics. See [V0.4 design and tests](doc/agent-scheduling-v0.4.md) (Chinese).
 
 V0.5 adds opt-in parallel detached Git worktrees, multi-engine assignment, review-gated integration, conflict preservation, and a final verified patch without modifying the source repository. See [V0.5 design and verification](doc/agent-scheduling-v0.5.md) (Chinese).
+
+V0.6 adds an opt-in durable local queue, interruption history, explicit immutable-baseline replay, and human-gated patch delivery. [Design and verification](doc/agent-scheduling-v0.6.md) (Chinese).
+
+V0.7 adds a same-input CLI benchmark with independent holdout, paired evidence-based routing, and optional queue time limits. Fixture evidence is excluded; real model comparison remains operator-run. [Design and reproducible examples](doc/agent-scheduling-v0.7.md) (Chinese).

@@ -121,3 +121,39 @@ def evidence_order(ordered: list[str], readiness: set[str], history, rates) -> t
     rest = [e for e in ordered if e not in candidates]
     detail = ", ".join(f"{e}: {sum(r.outcome=='passed' for r in samples[e])}/{len(samples[e])}" for e in ranked)
     return ranked+rest, "Validated routing: " + detail + ("; user-rate estimates used" if use_price else "; cost unknown")
+
+
+def paired_evidence_order(ordered: list[str], readiness: set[str], trials, rates) -> tuple[list[str], str]:
+    """Only conclusive, complete, same-input live-cli pairs may alter ranking.
+
+    Duplicate engine/pair records invalidate the pair rather than amplifying
+    evidence. The operator imports a local benchmark report; mode is a label,
+    not independent attestation of model identity or provider billing.
+    """
+    from statistics import median
+    candidates = [e for e in ordered if e in readiness and "code" in REGISTRY[e].roles]
+    by_pair = {}
+    for trial in trials:
+        if trial.mode != "live-cli" or trial.engine not in candidates:
+            continue
+        by_pair.setdefault(trial.pairId, []).append(trial)
+    complete = []
+    for group in by_pair.values():
+        if (len(group) == len(candidates) and {t.engine for t in group} == set(candidates)
+                and len({t.caseId for t in group}) == 1
+                and all(t.outcome in ("passed", "rejected") for t in group)):
+            complete.append(group)
+    if len(candidates) < 2 or len(complete) < 3:
+        return ordered, "Paired benchmark routing: fewer than 3 comparable live CLI pairs; preserve approved order"
+    samples = {e:[next(t for t in group if t.engine==e) for group in complete] for e in candidates}
+    quality = {e:sum(t.outcome=="passed" for t in samples[e]) for e in candidates}
+    prices = {}
+    for e in candidates:
+        if e in rates and all(t.inputTokens is not None and t.outputTokens is not None for t in samples[e]):
+            rate = rates[e]
+            prices[e] = median((t.inputTokens*rate.inputPerMillion+t.outputTokens*rate.outputPerMillion)/1e6 for t in samples[e])
+    use_price = len(prices)==len(candidates)
+    rank = sorted(candidates,key=lambda e:(-quality[e], prices[e] if use_price else 0,
+                                            median(t.durationMs for t in samples[e]), ordered.index(e)))
+    detail = ", ".join(f"{e}: {quality[e]}/{len(complete)}" for e in rank)
+    return rank+[e for e in ordered if e not in rank], "Paired benchmark routing: "+detail+("; user-rate estimates" if use_price else "; cost unknown")

@@ -11,7 +11,7 @@ import logging
 import os
 import socket
 import sys
-from contextlib import closing
+from contextlib import closing, asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Optional
 
@@ -45,8 +45,17 @@ from app.services.dag_executor import run_dag_stream
 from app.services.agent_registry import capabilities
 from app.services.agent_planner import create_agent_plan
 from app.services.parallel_executor import run_parallel_dag_stream
+from app.services.run_queue import queue
 
-app = FastAPI(title="MindAgentGraph Backend", version="0.1.0")
+@asynccontextmanager
+async def lifespan(_app):
+    try:
+        yield
+    finally:
+        await queue.shutdown()
+
+
+app = FastAPI(title="MindAgentGraph Backend", version="0.1.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -485,6 +494,45 @@ async def agent_plan(req: AgentPlanRequest,
         raise HTTPException(status_code=504, detail="Read-only planning timed out. No graph was applied.") from None
     except Exception:
         raise HTTPException(status_code=502, detail="Planning agent failed or could not authenticate; no graph was applied.") from None
+
+
+@app.get("/agents/queue")
+async def queue_list(projectDir: str):
+    try:
+        return {"jobs": queue.list(projectDir)}
+    except (ValueError, OSError) as exc:
+        raise HTTPException(400, detail=str(exc)) from None
+
+
+@app.post("/agents/queue")
+async def queue_submit(req: RunDagRequest, retryOf: str | None = None,
+                       x_provider_key: Annotated[Optional[str], Header(alias="X-Provider-Key")] = None):
+    try:
+        return await queue.enqueue(req, x_provider_key, retryOf)
+    except (ValueError, OSError) as exc:
+        raise HTTPException(400, detail=str(exc)) from None
+    except Exception:
+        raise HTTPException(400, detail="Queue preflight failed. No job started.") from None
+
+
+@app.post("/agents/queue/{job_id}/cancel")
+async def queue_cancel(job_id: str, projectDir: str):
+    try:
+        return queue.cancel(projectDir, job_id)
+    except (ValueError, OSError) as exc:
+        raise HTTPException(400, detail=str(exc)) from None
+
+
+@app.post("/agents/queue/{job_id}/decision")
+async def queue_decision(job_id: str, projectDir: str, approve: bool, confirmed: bool = False):
+    if not confirmed:
+        raise HTTPException(400, detail="Explicit human confirmation is required.")
+    try:
+        return await queue.decision(projectDir, job_id, approve)
+    except (ValueError, OSError) as exc:
+        raise HTTPException(400, detail=str(exc)) from None
+    except Exception:
+        raise HTTPException(400, detail="Delivery verification failed.") from None
 
 
 @app.post("/run/dag")

@@ -1,0 +1,279 @@
+{
+  "nodes": [
+    {
+      "id": "requirements",
+      "type": "asset",
+      "title": "需求 / 范围",
+      "position": {
+        "x": 0,
+        "y": 0
+      },
+      "contextMode": "inherit",
+      "fileScope": {
+        "allow": [],
+        "deny": []
+      },
+      "toolPolicy": {
+        "tools": [],
+        "deny": []
+      },
+      "data": {
+        "purpose": "修复 terrain_route.py 的 route。二维格网中 None 是水面/禁行格；四邻接，单步高差不得超过 max_climb，权重 1+绝对高差。找最小代价路径（确定性），包含起终点，不可通行或越界返回空列表。",
+        "outputs": [
+          {
+            "id": "requirements",
+            "name": "明确需求",
+            "type": "unknown"
+          }
+        ]
+      },
+      "purpose": "修复 terrain_route.py 的 route。二维格网中 None 是水面/禁行格；四邻接，单步高差不得超过 max_climb，权重 1+绝对高差。找最小代价路径（确定性），包含起终点，不可通行或越界返回空列表。",
+      "runHistory": [],
+      "resourceRefs": [],
+      "metadata": {},
+      "output": "修复 terrain_route.py 的 route。二维格网中 None 是水面/禁行格；四邻接，单步高差不得超过 max_climb，权重 1+绝对高差。找最小代价路径（确定性），包含起终点，不可通行或越界返回空列表。"
+    },
+    {
+      "id": "analysis",
+      "type": "analysis",
+      "title": "只读项目分析",
+      "position": {
+        "x": 300,
+        "y": 0
+      },
+      "contextMode": "inherit",
+      "fileScope": {
+        "allow": [],
+        "deny": []
+      },
+      "toolPolicy": {
+        "tools": [],
+        "deny": []
+      },
+      "data": {
+        "purpose": "阅读源代码与现有测试，定位故障、列出改动建议和验收条件。不修改任何文件。检查平地、绕高坡、代价最小、禁行水面、不可达、非法端点和确定性，不改测试。仅为算法原型验证，不宣称 UE 已验证。",
+        "executionEngine": "codex-code",
+        "provider": "local-codex",
+        "model": "",
+        "inputs": [
+          {
+            "id": "requirements",
+            "name": "需求",
+            "type": "unknown"
+          }
+        ],
+        "outputs": [
+          {
+            "id": "report",
+            "name": "分析报告",
+            "type": "unknown"
+          }
+        ]
+      },
+      "purpose": "阅读源代码与现有测试，定位故障、列出改动建议和验收条件。不修改任何文件。检查平地、绕高坡、代价最小、禁行水面、不可达、非法端点和确定性，不改测试。仅为算法原型验证，不宣称 UE 已验证。",
+      "runHistory": [],
+      "resourceRefs": [],
+      "metadata": {}
+    },
+    {
+      "id": "implement",
+      "type": "code",
+      "title": "Agent 实施",
+      "position": {
+        "x": 620,
+        "y": 0
+      },
+      "contextMode": "inherit",
+      "fileScope": {
+        "allow": [
+          "terrain_route.py"
+        ],
+        "deny": [
+          "test_*.py",
+          "tests/**",
+          "pytest.ini",
+          "README.md"
+        ]
+      },
+      "toolPolicy": {
+        "tools": [],
+        "deny": []
+      },
+      "data": {
+        "purpose": "根据上游分析完成实际代码修复。只修改目标源码；不得改测试、pytest.ini 或安装依赖。可执行现有测试验证。检查平地、绕高坡、代价最小、禁行水面、不可达、非法端点和确定性，不改测试。仅为算法原型验证，不宣称 UE 已验证。",
+        "executionEngine": "codex-code",
+        "provider": "local-codex",
+        "model": "",
+        "inputs": [
+          {
+            "id": "report",
+            "name": "分析报告",
+            "type": "unknown"
+          }
+        ],
+        "outputs": [
+          {
+            "id": "codeOutput",
+            "name": "执行产物",
+            "type": "unknown"
+          }
+        ]
+      },
+      "purpose": "根据上游分析完成实际代码修复。只修改目标源码；不得改测试、pytest.ini 或安装依赖。可执行现有测试验证。检查平地、绕高坡、代价最小、禁行水面、不可达、非法端点和确定性，不改测试。仅为算法原型验证，不宣称 UE 已验证。",
+      "runHistory": [],
+      "resourceRefs": [],
+      "metadata": {}
+    },
+    {
+      "id": "test",
+      "type": "test",
+      "title": "真实 pytest 测试",
+      "position": {
+        "x": 940,
+        "y": 0
+      },
+      "contextMode": "inherit",
+      "fileScope": {
+        "allow": [],
+        "deny": []
+      },
+      "toolPolicy": {
+        "tools": [],
+        "deny": []
+      },
+      "data": {
+        "purpose": "执行现有测试并产生真实退出码；不通过时不可交付。",
+        "testCommand": "python -m pytest",
+        "timeoutSeconds": 60,
+        "inputs": [
+          {
+            "id": "implementation",
+            "name": "实现结果",
+            "type": "unknown"
+          }
+        ],
+        "outputs": [
+          {
+            "id": "testReport",
+            "name": "实际测试结果",
+            "type": "unknown"
+          }
+        ]
+      },
+      "purpose": "执行现有测试并产生真实退出码；不通过时不可交付。",
+      "runHistory": [],
+      "resourceRefs": [],
+      "metadata": {}
+    },
+    {
+      "id": "review",
+      "type": "task",
+      "title": "独立验收",
+      "position": {
+        "x": 1260,
+        "y": 0
+      },
+      "contextMode": "inherit",
+      "fileScope": {
+        "allow": [],
+        "deny": []
+      },
+      "toolPolicy": {
+        "tools": [],
+        "deny": []
+      },
+      "data": {
+        "purpose": "审核实际 diff、测试结果和要求。发现漏测、越权或违反约定则 passed=false 并给出具体修复建议；否则 passed=true 并写明依据。只输出 JSON。检查平地、绕高坡、代价最小、禁行水面、不可达、非法端点和确定性，不改测试。仅为算法原型验证，不宣称 UE 已验证。",
+        "reviewTargetNodeId": "implement",
+        "maxReviewRetries": 2,
+        "provider": "local-codex",
+        "model": "",
+        "inputs": [
+          {
+            "id": "testReport",
+            "name": "测试记录",
+            "type": "unknown"
+          }
+        ],
+        "outputs": [
+          {
+            "id": "verdict",
+            "name": "审核结论",
+            "type": "unknown"
+          }
+        ]
+      },
+      "purpose": "审核实际 diff、测试结果和要求。发现漏测、越权或违反约定则 passed=false 并给出具体修复建议；否则 passed=true 并写明依据。只输出 JSON。检查平地、绕高坡、代价最小、禁行水面、不可达、非法端点和确定性，不改测试。仅为算法原型验证，不宣称 UE 已验证。",
+      "runHistory": [],
+      "resourceRefs": [],
+      "metadata": {}
+    },
+    {
+      "id": "summary",
+      "type": "test",
+      "title": "独立集成测试",
+      "position": {
+        "x": 1580,
+        "y": 0
+      },
+      "contextMode": "inherit",
+      "fileScope": {
+        "allow": [],
+        "deny": []
+      },
+      "toolPolicy": {
+        "tools": [],
+        "deny": []
+      },
+      "data": {
+        "purpose": "在私有集成检出中运行最终 pytest，退出码必须为零。",
+        "testCommand": "python -m pytest",
+        "timeoutSeconds": 120
+      },
+      "purpose": "在私有集成检出中运行最终 pytest，退出码必须为零。",
+      "runHistory": [],
+      "resourceRefs": [],
+      "metadata": {}
+    }
+  ],
+  "links": [
+    {
+      "id": "l1",
+      "source": "requirements",
+      "target": "analysis",
+      "sourceHandle": "requirements",
+      "targetHandle": "requirements",
+      "label": "requirements"
+    },
+    {
+      "id": "l2",
+      "source": "analysis",
+      "target": "implement",
+      "sourceHandle": "report",
+      "targetHandle": "report",
+      "label": "report"
+    },
+    {
+      "id": "l3",
+      "source": "implement",
+      "target": "test",
+      "sourceHandle": "codeOutput",
+      "targetHandle": "implementation",
+      "label": "implementation"
+    },
+    {
+      "id": "l4",
+      "source": "test",
+      "target": "review",
+      "sourceHandle": "testReport",
+      "targetHandle": "testReport",
+      "label": "testReport"
+    },
+    {
+      "id": "l5",
+      "source": "review",
+      "target": "summary",
+      "label": "verdict"
+    }
+  ]
+}

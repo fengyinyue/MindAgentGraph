@@ -18,7 +18,7 @@ from app.services.memory import read_memory, write_memory
 from app.services.runner import run_node_stream
 from app.services.operator_runner import ENGINE_PROVIDER, run_code_operator, run_test_operator, split_code_marker
 from app.services.planner import DEFAULT_MODELS, DEFAULT_PROVIDER
-from app.services.agent_registry import REGISTRY, available, choose_agent, NoEligibleAgent, evidence_order
+from app.services.agent_registry import REGISTRY, available, choose_agent, NoEligibleAgent, evidence_order, paired_evidence_order
 
 
 def sse(event: str, data: object) -> str:
@@ -303,6 +303,9 @@ class Workflow:
         if dispatch_policy and dispatch_policy.strategy == "validated":
             self.code_order, self.rank_reason = evidence_order(
                 self.code_order, self.readiness, dispatch_policy.history, dispatch_policy.rates)
+        elif dispatch_policy and dispatch_policy.strategy == "paired":
+            self.code_order, self.rank_reason = paired_evidence_order(
+                self.code_order,self.readiness,dispatch_policy.benchmarks,dispatch_policy.rates)
 
     def role(self, node: Node) -> str | None:
         if node.type in {"code", "analysis"}:

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import hashlib
 import os
 import subprocess
 import uuid
@@ -200,7 +201,8 @@ def validate_scope(module: Module, files: list[str], test_files: list[str], work
 async def run_parallel_dag_stream(*,graph: Graph,project_path: str|None,provider: str|None,
         model: str|None,api_key: str|None,allow_code: bool=False,root_node_id: str|None=None,
         project_dir: str|None=None,provider_keys: dict[str,str]|None=None,
-        max_concurrency: int=2,dispatch_policy: DispatchPolicy|None=None) -> AsyncIterator[str]:
+        max_concurrency: int=2,dispatch_policy: DispatchPolicy|None=None,
+        expected_base: str|None=None, require_human_review: bool=False) -> AsyncIterator[str]:
     queue: asyncio.Queue[tuple[str,dict]|None]=asyncio.Queue()
     secrets=[k for k in [api_key,*(provider_keys or {}).values(),os.environ.get("DEEPSEEK_API_KEY"),os.environ.get("OPENAI_API_KEY"),os.environ.get("ANTHROPIC_API_KEY")] if k]
     def scrub(v):
@@ -239,6 +241,8 @@ async def run_parallel_dag_stream(*,graph: Graph,project_path: str|None,provider
                 raise ValueError("Agent attempt budget too small for all modules.")
             src=Path(project_dir).resolve()
             base,baseline=await source_preflight(src,[m.test for m in modules]+[final])
+            if expected_base and base!=expected_base:
+                raise ValueError("Source baseline changed since queue authorization; reauthorize a new run.")
             # Verify every selected execution role before cloning/launching.
             probe=wf(src)
             for m in modules:
@@ -331,7 +335,7 @@ async def run_parallel_dag_stream(*,graph: Graph,project_path: str|None,provider
                     except asyncio.CancelledError:
                         records[m.id].update(status="cancelled");raise
                     except Exception as exc:
-                        records[m.id].update(status="failed",error=scrub(str(exc)))
+                        records[m.id].update(status="failed",error="Module failed; inspect retained worktree." if require_human_review else scrub(str(exc)))
                         return exc
                     finally:
                         outputs.update(runner.output);publish()
@@ -385,10 +389,13 @@ async def run_parallel_dag_stream(*,graph: Graph,project_path: str|None,provider
             if len(patch)>100_000_000:
                 raise ValueError("Result patch exceeds 100 MB; inspect retained checkout.")
             patch_path=run_dir/"result.patch"
-            patch_path.write_bytes(patch)
             unchanged=await head(src)==base and await status(src)==baseline
-            report.update(status="ready",integrationCommit=final_head,patch=str(patch_path),
+            report.update(status="awaiting_review" if require_human_review else "ready",
+                          integrationCommit=final_head,patchSha256=hashlib.sha256(patch).hexdigest(),
                           sourceUnchanged=unchanged,finalTestPassed=True)
+            if not require_human_review:
+                patch_path.write_bytes(patch)
+                report["patch"]=str(patch_path)
             publish()
             emit("done",{"results":outputs,"agentAttempts":budget.used,"workspace":report})
         except WorkflowPaused as exc:
@@ -400,7 +407,7 @@ async def run_parallel_dag_stream(*,graph: Graph,project_path: str|None,provider
             raise
         except Exception as exc:
             if report.get("status")!="conflict":report["status"]="failed"
-            report["error"]=scrub(str(exc))
+            report["error"]="Run failed; inspect retained worktree and conflict metadata." if require_human_review else scrub(str(exc))
             if manifest:
                 try:report["sourceUnchanged"]=await head(src)==base and await status(src)==baseline
                 except Exception:pass
