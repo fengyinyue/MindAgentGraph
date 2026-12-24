@@ -128,6 +128,8 @@ class DispatchPolicy(BaseModel):
     engines: list[CodeExecutionEngine] = Field(min_length=1, max_length=4)
     maxAgentAttempts: int = Field(default=12, ge=1, le=100, strict=True)
     strategy: Literal["priority", "validated"] = "priority"
+    parallelWorkers: Optional[int] = Field(default=None, ge=2, le=4, strict=True)
+    parallelDistribution: Literal["spread", "ranked"] = "spread"
     history: list[AgentEvidence] = Field(default_factory=list, max_length=120)
     rates: dict[CodeExecutionEngine, AgentRate] = Field(default_factory=dict)
 

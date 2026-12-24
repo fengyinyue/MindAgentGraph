@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import type { WorkspaceRun } from "@/api/backend";
 
 export interface MonitorLog {
   id: string;
@@ -39,6 +40,8 @@ interface MonitorState {
   logs: MonitorLog[];
   tokenUsages: TokenUsage[];
   dagProgress: DagProgress[];
+  workspaceRun: WorkspaceRun | null;
+  setWorkspaceRun: (run: WorkspaceRun | null) => void;
   addLog: (entry: Omit<MonitorLog, "id" | "timestamp">) => void;
   addTokenUsage: (usage: Omit<TokenUsage, "id" | "timestamp">) => void;
   updateDagProgress: (progress: DagProgress) => void;
@@ -54,6 +57,8 @@ export const useMonitorStore = create<MonitorState>((set) => ({
   logs: [],
   tokenUsages: [],
   dagProgress: [],
+  workspaceRun: null,
+  setWorkspaceRun: (workspaceRun) => set({ workspaceRun }),
 
   addLog: (entry) =>
     set((s) => ({

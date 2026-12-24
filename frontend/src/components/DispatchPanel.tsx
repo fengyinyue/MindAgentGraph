@@ -3,6 +3,7 @@ import { createAgentPlan, getAgentCapabilities, type AgentCapability, type Dispa
 import { useGraphStore } from "@/store/graphStore";
 import { useKeyStore } from "@/store/keyStore";
 import { useDispatchHistoryStore } from "@/store/dispatchHistoryStore";
+import { useMonitorStore } from "@/store/monitorStore";
 import type { CodeExecutionEngine, Graph, NodeBase } from "@shared/types";
 
 const TESTS = ["python -m pytest", "uv run pytest", "npm test", "npm run test", "npm run build", "tsc --noEmit"];
@@ -47,6 +48,9 @@ export default function DispatchPanel({ onClose, onRun }: {
   const [scope, setScope] = useState("");
   const [test, setTest] = useState(TESTS[0]);
   const [retries, setRetries] = useState(1);
+  const [parallelWorkers,setParallelWorkers]=useState(0);
+  const [parallelDistribution,setParallelDistribution]=useState<"spread"|"ranked">("spread");
+  const workspace=useMonitorStore(s=>s.workspaceRun);
   const [strategy, setStrategy] = useState<"priority" | "validated">("priority");
   const [rateDrafts, setRateDrafts] = useState<Partial<Record<CodeExecutionEngine,{input:string;output:string}>>>({});
   const [planner, setPlanner] = useState<CodeExecutionEngine>("deepseek-harness");
@@ -84,6 +88,7 @@ export default function DispatchPanel({ onClose, onRun }: {
       rates[id]={inputPerMillion:Number(d.input),outputPerMillion:Number(d.output)};
   }
   const policy: DispatchPolicy = {engines:checked,maxAgentAttempts:budget,strategy,
+    ...(parallelWorkers ? {parallelWorkers,parallelDistribution} : {}),
     ...(strategy==="validated" ? {history:evidence.map(({id: _id,...other})=>other),rates} : {})};
   const generatePlan = async () => {
     if(!projectDir || !activePlanner || !goal.trim() || !paths.length || !planningTests.length) return;
@@ -164,6 +169,23 @@ export default function DispatchPanel({ onClose, onRun }: {
               <input aria-label={`${id} 输出价格`} className="mag-input w-24" type="number" min="0" step="0.01" placeholder="输出 USD/M" value={rateDrafts[id]?.output??""} onChange={e=>setRateDrafts(s=>({...s,[id]:{...s[id],input:s[id]?.input??"",output:e.target.value}}))}/>
             </div>)}
             <p className="mt-2 text-zinc-500">费率可留空；仅按上报输入/输出 Token 估算，不含缓存差异、订阅费用或账单保证。</p>
+          </div>}
+          <div className="my-3 border border-zinc-700 rounded-lg p-3">
+            <label>并行工作区 <select aria-label="并行工作区" className="mag-input ml-2" value={parallelWorkers} onChange={e=>setParallelWorkers(Number(e.target.value))}>
+              <option value={0}>关闭（原工作目录串行）</option>{[2,3,4].map(n=><option key={n} value={n}>{n} 个独立工作区</option>)}
+            </select></label>
+            <p className="mt-2 text-xs text-zinc-400">开启后仅支持完整多模块图（各模块 Analysis→Execution→Test→Review，最终集成 Test），从干净 Git 源克隆到相邻 .mag-runs；模块并行、依赖审核、实际冲突停止。不会改动或推送原仓库；不包含未提交、忽略文件；不支持 LFS、子模块或跟踪的符号链接。</p>
+            {parallelWorkers>0&&<div><label className="block mt-2 text-xs">并行分配 <select aria-label="并行分配" className="mag-input ml-2" value={parallelDistribution} onChange={e=>setParallelDistribution(e.target.value as "spread"|"ranked")}><option value="spread">分散到不同已授权 Agent</option><option value="ranked">按优先级/历史集中</option></select></label><p className="mt-1 text-xs text-amber-300">所有模块共用上面的 Agent 启动预算；需要独立测试。启用并行可能同时消耗多个 Agent 的账号额度。</p></div>}
+          </div>
+          {workspace&&<div className="my-3 border border-zinc-700 rounded-lg p-3" aria-label="隔离工作区运行结果">
+            <div className="flex items-center gap-2"><strong>最近隔离运行</strong><span className={workspace.status==="ready"?"text-emerald-400":workspace.status==="conflict"||workspace.status==="failed"?"text-red-300":"text-zinc-400"}>{({ready:"已验收交付",conflict:"集成冲突",failed:"失败",paused:"待确认",cancelled:"已取消",cancel_requested:"已请求取消",preflight:"检查",preparing:"准备",running:"运行中",validating:"最终验收"})[workspace.status]}</span></div>
+            {workspace.error&&<p className="mt-1 text-xs text-red-300 break-all">{workspace.error}</p>}
+            {workspace.conflicts?.length ? <p className="mt-1 text-xs text-red-300">冲突：{workspace.conflicts.join(", ")}{workspace.integrationClean===false?"（集成目录可能仍有冲突状态）":""}</p>:null}
+            {workspace.modules.map(m=><div key={m.id} className="mt-2 text-xs border-t border-zinc-700 pt-1"><strong>{m.title}</strong> · {m.status} {m.writerEngine??m.assignedEngine??""} {m.commit? `· ${m.commit.slice(0,10)}`:""}<div className="text-zinc-500 break-all">{m.workDir}</div>{m.error&&<p className="text-red-300">{m.error}</p>}</div>)}
+            {workspace.sourceUnchanged===true&&<p className="mt-2 text-xs text-emerald-400">源仓库 HEAD 与工作树未变。</p>}
+            {workspace.sourceUnchanged===false&&<p className="mt-2 text-xs text-amber-300">源仓库在运行期间变化，交付仍基于起始提交，请人工核对。</p>}
+            {[["集成目录",workspace.integrationDir],["运行记录",workspace.manifest],["通过验收的补丁",workspace.patch]].map(([label,value])=>value&&<label key={label} className="block mt-2 text-xs">{label}<input className="mag-input w-full mt-1" value={value} readOnly onFocus={e=>e.target.select()}/></label>)}
+            {workspace.integrationCommit&&<p className="text-xs text-zinc-500 mt-1">集成 Commit：{workspace.integrationCommit}</p>}
           </div>}
           <p className="text-xs text-zinc-400 mt-2">覆盖分析、实施、独立审核；审核不通过时按顺序升级，下一个引擎不会继承之前的 Session ID。其他文本节点仍用原有 Provider。预算限制启动次数，不是 Token 或金额硬上限。</p>
           {checked.length > 0 && !covers && <p className="text-amber-300 text-xs mt-2">当前选择缺少分析、实施或审核能力，完整修复流程不可运行。</p>}

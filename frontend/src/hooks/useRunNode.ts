@@ -1475,7 +1475,7 @@ export function useRunNode() {
       return false;
     }
     if (projectRequired && !window.confirm(
-      `执行 DAG 将在以下工程目录运行代码代理和测试，可能实际修改文件。审核失败时可能按节点设置自动返工。\n\n${state.projectDir}\n\n${dispatchPolicy ? `智能调度将覆盖 Analysis / Execution / Review Gate 的执行器，允许这些引擎读取任务上下文：${dispatchPolicy.engines.join(" → ")}；策略：${dispatchPolicy.strategy === "validated" ? "按已验收历史进行排序" : "手动优先级"}；最多 ${dispatchPolicy.maxAgentAttempts} 次 Agent 节点启动（不等于费用上限）。\n\n` : ""}请确认已备份或使用隔离工作副本，继续？`,
+      `${dispatchPolicy?.parallelWorkers ? `隔离并行模式：从干净的 Git 源仓库克隆到相邻 .mag-runs 目录，最多 ${dispatchPolicy.parallelWorkers} 个独立工作区并发，${dispatchPolicy.parallelDistribution==="ranked"?"按优先级/历史集中执行":"分散到不同已授权 Agent"}；只在私有副本中修改、审核、集成与测试。不会向源仓库提交或推送。源仓库必须已提交且没有未跟踪内容，不支持 LFS/子模块/跟踪的符号链接；最终产物为独立检出与补丁。` : "执行 DAG 将在以下工程目录运行代码代理和测试，可能实际修改文件。审核失败时可能按节点设置自动返工。"}\n\n${state.projectDir}\n\n${dispatchPolicy ? `智能调度将覆盖 Analysis / Execution / Review Gate 的执行器，允许这些引擎读取任务上下文：${dispatchPolicy.engines.join(" → ")}；策略：${dispatchPolicy.strategy === "validated" ? "按已验收历史进行排序" : "手动优先级"}；最多 ${dispatchPolicy.maxAgentAttempts} 次 Agent 节点启动（不等于费用上限）。\n\n` : ""}请确认已备份或使用隔离工作副本，继续？`,
     )) return false;
     const runId = crypto.randomUUID();
     const ctrl = new AbortController();
@@ -1500,6 +1500,7 @@ export function useRunNode() {
     activeAbort = ctrl;
     setRunning(`dag:${runId}`);
     useMonitorStore.getState().clearDagProgress();
+    if (dispatchPolicy?.parallelWorkers) useMonitorStore.getState().setWorkspaceRun(null);
     useMonitorStore.getState().addLog({
       level: "info", source: "dag", status: "START",
       message: rootNode ? `Subtree DAG from "${rootNode.title}" started (${provider})` : `DAG run started (${provider})`,
@@ -1599,12 +1600,22 @@ export function useRunNode() {
             const saved = getNode(nodeId)?.runHistory?.find(x => x.id === record.id);
             if (saved) useDispatchHistoryStore.getState().record(saved, outcome);
           },
+          onWorkspace: (workspace) => {
+            const monitor=useMonitorStore.getState();
+            const previous=monitor.workspaceRun;
+            monitor.setWorkspaceRun(workspace);
+            if(previous?.status!==workspace.status || previous?.modules.some((m,i)=>m.status!==workspace.modules[i]?.status)) {
+              monitor.addLog({level:["failed","conflict"].includes(workspace.status)?"warn":"info",source:"dag",status:"WORKSPACE",
+                message:`隔离工作区 ${workspace.status} · ${workspace.modules.filter(m=>m.status==="integrated").length}/${workspace.modules.length} 集成${workspace.error ? ` · ${workspace.error}` : ""}${workspace.manifest ? ` · ${workspace.manifest}` : ""}`});
+            }
+          },
           onLog: (entry) => useMonitorStore.getState().addLog({
             level: entry.level ?? "info", source: "dag",
             status: entry.status, nodeId: entry.nodeId, nodeTitle: entry.nodeTitle,
             message: entry.message ?? "",
           }),
           onDone: (result) => {
+            if(result.workspace)useMonitorStore.getState().setWorkspaceRun(result.workspace);
             terminal = true;
             ok = !result.pausedAt && !result.failedAt && ![...finalStatuses.values()].some(
               (status) => status === "error" || status === "needs_confirmation" || status === "running",
@@ -1631,6 +1642,11 @@ export function useRunNode() {
       );
       return terminal && ok && !ctrl.signal.aborted;
     } finally {
+      if(ctrl.signal.aborted && dispatchPolicy?.parallelWorkers) {
+        const monitor=useMonitorStore.getState(), workspace=monitor.workspaceRun;
+        if(workspace && !["ready","failed","conflict","paused","cancelled"].includes(workspace.status))
+          monitor.setWorkspaceRun({...workspace,status:"cancel_requested"});
+      }
       // No attempt is allowed to remain "running" following cancellation or a broken stream.
       for (const [id, status] of finalStatuses) {
         if (status !== "running") continue;

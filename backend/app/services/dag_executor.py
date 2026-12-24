@@ -269,12 +269,17 @@ def _review_verdict(output: str) -> dict[str, Any]:
     return result
 
 
+@dataclass
+class AttemptBudget:
+    used: int = 0
+
+
 class Workflow:
     def __init__(self, *, project_path: str | None, project_dir: str | None,
                  provider: str | None, model: str | None, api_key: str | None,
                  provider_keys: dict[str, str] | None, allow_code: bool,
                  max_concurrency: int, emit: Callable[[str, dict[str, Any]], None],
-                 dispatch_policy: DispatchPolicy | None = None):
+                 dispatch_policy: DispatchPolicy | None = None, shared_budget: AttemptBudget | None = None):
         self.project_path = project_path
         self.project_dir = project_dir
         self.provider = provider or DEFAULT_PROVIDER
@@ -288,7 +293,7 @@ class Workflow:
         self.attempts: dict[str, int] = {}
         self.run_id = uuid.uuid4().hex
         self.dispatch_policy = dispatch_policy
-        self.agent_attempts = 0
+        self.budget = shared_budget if shared_budget is not None else AttemptBudget()
         self.readiness = {
             e for e in dict.fromkeys(dispatch_policy.engines)
             if available(REGISTRY[e], has_deepseek_key=bool(self.key("deepseek")))
@@ -325,10 +330,14 @@ class Workflow:
         model = DEFAULT_MODELS.get(cap.provider) if cap.id == "native-tools" else None
         return cap.provider, model, cap.id, reason
 
+    @property
+    def agent_attempts(self) -> int:
+        return self.budget.used
+
     def reserve_attempt(self, node: Node) -> None:
         if self.dispatch_policy and self.agent_attempts >= self.dispatch_policy.maxAgentAttempts:
             raise WorkflowError(node.id, f"Agent attempt budget exhausted ({self.agent_attempts}/{self.dispatch_policy.maxAgentAttempts}); no additional agent launched.")
-        self.agent_attempts += 1
+        self.budget.used += 1
 
     def config(self, node: Node) -> tuple[str, str | None, str | None]:
         engine = None

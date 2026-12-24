@@ -716,6 +716,8 @@ export interface DispatchPolicy {
   engines: CodeExecutionEngine[];
   maxAgentAttempts: number;
   strategy?: "priority" | "validated";
+  parallelWorkers?: number;
+  parallelDistribution?: "spread" | "ranked";
   history?: AgentEvidence[];
   rates?: Partial<Record<CodeExecutionEngine, AgentRate>>;
 }
@@ -792,11 +794,30 @@ export interface DagNodeProgress extends Omit<DagProgress, "runId"> {
   output?: string;
 }
 
+export interface WorkspaceRun {
+  status: "preflight" | "preparing" | "running" | "validating" | "ready" | "failed" | "conflict" | "paused" | "cancelled" | "cancel_requested";
+  runId?: string;
+  runDir?: string;
+  integrationDir?: string;
+  manifest?: string;
+  baseCommit?: string;
+  integrationCommit?: string;
+  patch?: string;
+  sourceUnchanged?: boolean;
+  finalTestPassed?: boolean;
+  integrationClean?: boolean;
+  agentAttempts: number;
+  error?: string;
+  conflicts?: string[];
+  modules: { id: string; title: string; status: string; dependsOn: string[]; workDir?: string; baseCommit?: string; commit?: string; integratedCommit?: string; assignedEngine?: string; writerEngine?: string; files?: string[]; conflicts?: string[]; error?: string }[];
+}
+
 export interface DagTerminal {
   results?: Record<string, string>;
   pausedAt?: string;
   failedAt?: string;
   agentAttempts?: number;
+  workspace?: WorkspaceRun;
 }
 
 export interface RunDagCallbacks {
@@ -810,6 +831,7 @@ export interface RunDagCallbacks {
   onUsage?: (nodeId: string, usage: Partial<TokenUsage>) => void;
   onMetrics?: (nodeId: string, metrics: AgentMetrics) => void;
   onValidation?: (nodeId: string, attempt: number, outcome: "passed" | "rejected") => void;
+  onWorkspace?: (workspace: WorkspaceRun) => void;
   onDone: (result: DagTerminal) => void;
   onError: (message: string, nodeId?: string) => void;
   signal?: AbortSignal;
@@ -906,6 +928,9 @@ export async function runDagStream(input: RunDagInput, cb: RunDagCallbacks): Pro
           const data = parseJson<{ nodeId?: string; attempt?: number; outcome?: "passed" | "rejected" }>(safeData,{});
           if (data.nodeId && typeof data.attempt === "number" && (data.outcome === "passed" || data.outcome === "rejected"))
             cb.onValidation?.(data.nodeId,data.attempt,data.outcome);
+        } else if (event.type === "workspace") {
+          const data = parseJson<WorkspaceRun | null>(safeData,null);
+          if (data?.status && Array.isArray(data.modules)) cb.onWorkspace?.(data);
         } else if (event.type === "done") {
           terminal = true;
           cb.onDone(parseJson<DagTerminal>(safeData, {}));

@@ -44,6 +44,7 @@ from app.services.operator_runner import run_code_operator
 from app.services.dag_executor import run_dag_stream
 from app.services.agent_registry import capabilities
 from app.services.agent_planner import create_agent_plan
+from app.services.parallel_executor import run_parallel_dag_stream
 
 app = FastAPI(title="MindAgentGraph Backend", version="0.1.0")
 
@@ -491,8 +492,9 @@ async def run_dag(
     req: RunDagRequest,
     x_provider_key: Annotated[Optional[str], Header(alias="X-Provider-Key")] = None,
 ) -> StreamingResponse:
+    runner = run_parallel_dag_stream if req.dispatchPolicy and req.dispatchPolicy.parallelWorkers else run_dag_stream
     return StreamingResponse(
-        run_dag_stream(
+        runner(
             graph=req.graph,
             project_path=req.projectPath,
             provider=req.provider,

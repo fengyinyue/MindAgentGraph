@@ -270,3 +270,5 @@ Requirement -> Analysis -> Design -> Execution -> Test -> Review
 工具栏「智能调度」可发现本机成熟 Agent、设置本次允许的执行器和优先级、从需求生成带确定性测试及独立审核的五节点修复图，并在审核拒绝后有界升级执行器。运行记录包含实际执行器、耗时及已上报用量。启动次数预算不等于费用上限。详见 [Agent 生产调度说明](doc/agent-scheduling-v0.3.md)。
 
 V0.4 增加了经确认的只读多模块规划、针对性 pytest、模块依赖审核和本机验收统计驱动的可解释自动路由。详见 [V0.4 多模块规划与验收驱动调度](doc/agent-scheduling-v0.4.md)。
+
+V0.5 新增独立 Git 工作区并行开发、多 Agent 分散分配、审核后集成、真实冲突检测、最终验收和本地补丁交付。不自动修改原仓库。[V0.5 设计及验收记录](doc/agent-scheduling-v0.5.md)。
